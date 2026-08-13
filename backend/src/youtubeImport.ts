@@ -88,7 +88,11 @@ export async function importYoutubeAudio(
 
 async function runYtDlp(youtubeUrl: string, workDir: string): Promise<void> {
   const executable = resolveYtDlpExecutable();
-  const args = buildYtDlpArgs(youtubeUrl, workDir);
+  const args = buildYtDlpArgs(
+    youtubeUrl,
+    workDir,
+    resolveYtDlpCookiesPath(),
+  );
 
   await new Promise<void>((resolve, reject) => {
     const child = spawn(executable, args, {
@@ -149,12 +153,14 @@ async function runYtDlp(youtubeUrl: string, workDir: string): Promise<void> {
 export function buildYtDlpArgs(
   youtubeUrl: string,
   workDir: string,
+  cookiesPath?: string,
 ): string[] {
   return [
     "--no-playlist",
     "--no-progress",
     "--js-runtimes",
     "node",
+    ...(cookiesPath ? ["--cookies", cookiesPath] : []),
     "--write-info-json",
     "--match-filter",
     `duration <= ${MAX_DURATION_SECONDS}`,
@@ -295,6 +301,22 @@ function resolveYtDlpExecutable(): string {
   const localExecutable = localCandidates.find((candidate) => existsSync(candidate));
 
   return localExecutable ?? "yt-dlp";
+}
+
+function resolveYtDlpCookiesPath(): string | undefined {
+  const configuredPath = process.env.YT_DLP_COOKIES_PATH?.trim();
+  if (!configuredPath) {
+    return undefined;
+  }
+
+  if (!existsSync(configuredPath)) {
+    throw new YoutubeImportServiceError(
+      "YouTube authentication is configured but unavailable on this server.",
+      503,
+    );
+  }
+
+  return configuredPath;
 }
 
 async function readVideoTitle(infoPath: string | null): Promise<string | null> {

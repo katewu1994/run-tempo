@@ -154,6 +154,7 @@ The frontend automatically uses the local backend during Vite development.
 | `ALLOWED_ORIGINS` | No | Local development origins | Comma-separated CORS allowlist; `*` allows every origin |
 | `STATIC_ASSETS_DIR` | No | Disabled | Directory served as the production frontend |
 | `YT_DLP_PATH` | No | Auto-detected | Explicit path to the yt-dlp executable |
+| `YT_DLP_COOKIES_PATH` | No | None | Path to a Netscape-format YouTube cookie file. In production, mount it from Secret Manager instead of storing it in the repository. |
 | `MUSICBRAINZ_USER_AGENT` | No | RunTempo default | User-Agent sent to MusicBrainz |
 
 ### Frontend build variables

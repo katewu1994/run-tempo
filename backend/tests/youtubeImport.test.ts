@@ -18,6 +18,31 @@ test("enables the bundled Node runtime for YouTube challenges", () => {
   assert.equal(args.at(-1), "https://www.youtube.com/watch?v=test-video");
 });
 
+test("passes an explicitly mounted YouTube cookie file to yt-dlp", () => {
+  const args = buildYtDlpArgs(
+    "https://www.youtube.com/watch?v=test-video",
+    "/tmp/import-test",
+    "/secrets/youtube/cookies.txt",
+  );
+  const cookiesFlagIndex = args.indexOf("--cookies");
+
+  assert.notEqual(cookiesFlagIndex, -1);
+  assert.equal(
+    args[cookiesFlagIndex + 1],
+    "/secrets/youtube/cookies.txt",
+  );
+  assert.equal(args.at(-1), "https://www.youtube.com/watch?v=test-video");
+});
+
+test("does not require YouTube cookies for local development", () => {
+  const args = buildYtDlpArgs(
+    "https://www.youtube.com/watch?v=test-video",
+    "/tmp/import-test",
+  );
+
+  assert.equal(args.includes("--cookies"), false);
+});
+
 test("classifies YouTube human-verification failures without logging URLs", () => {
   const error = classifyYtDlpFailure(
     "ERROR: [youtube] Sign in to confirm you're not a bot. " +
