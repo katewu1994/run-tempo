@@ -7,11 +7,13 @@ import { join, resolve } from "node:path";
 const MAX_DURATION_SECONDS = 15 * 60;
 const IMPORT_TIMEOUT_MS = 2 * 60 * 1000;
 const MAX_STDERR_LENGTH = 12_000;
+const MAX_DIAGNOSTIC_LENGTH = 2_000;
 
 export class YoutubeImportServiceError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly diagnostic?: string,
   ) {
     super(message);
     this.name = "YoutubeImportServiceError";
@@ -86,24 +88,7 @@ export async function importYoutubeAudio(
 
 async function runYtDlp(youtubeUrl: string, workDir: string): Promise<void> {
   const executable = resolveYtDlpExecutable();
-  const args = [
-    "--no-playlist",
-    "--no-progress",
-    "--no-warnings",
-    "--write-info-json",
-    "--match-filter",
-    `duration <= ${MAX_DURATION_SECONDS}`,
-    "--max-filesize",
-    "50M",
-    "--extract-audio",
-    "--audio-format",
-    "mp3",
-    "--audio-quality",
-    "5",
-    "--output",
-    join(workDir, "audio.%(ext)s"),
-    youtubeUrl,
-  ];
+  const args = buildYtDlpArgs(youtubeUrl, workDir);
 
   await new Promise<void>((resolve, reject) => {
     const child = spawn(executable, args, {
@@ -133,9 +118,7 @@ async function runYtDlp(youtubeUrl: string, workDir: string): Promise<void> {
 
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
-      if (stderr.length < MAX_STDERR_LENGTH) {
-        stderr += chunk;
-      }
+      stderr = `${stderr}${chunk}`.slice(-MAX_STDERR_LENGTH);
     });
 
     child.once("error", (error: NodeJS.ErrnoException) => {
@@ -158,28 +141,145 @@ async function runYtDlp(youtubeUrl: string, workDir: string): Promise<void> {
         return;
       }
 
-      const normalizedError = stderr.toLowerCase();
-      if (
-        normalizedError.includes("does not pass filter") ||
-        normalizedError.includes("larger than max-filesize")
-      ) {
-        finish(
-          new YoutubeImportServiceError(
-            "Use a YouTube video shorter than 15 minutes.",
-            413,
-          ),
-        );
-        return;
-      }
-
-      finish(
-        new YoutubeImportServiceError(
-          "Unable to import this YouTube video. It may be private, restricted, or unavailable.",
-          502,
-        ),
-      );
+      finish(classifyYtDlpFailure(stderr));
     });
   });
+}
+
+export function buildYtDlpArgs(
+  youtubeUrl: string,
+  workDir: string,
+): string[] {
+  return [
+    "--no-playlist",
+    "--no-progress",
+    "--js-runtimes",
+    "node",
+    "--write-info-json",
+    "--match-filter",
+    `duration <= ${MAX_DURATION_SECONDS}`,
+    "--max-filesize",
+    "50M",
+    "--extract-audio",
+    "--audio-format",
+    "mp3",
+    "--audio-quality",
+    "5",
+    "--output",
+    join(workDir, "audio.%(ext)s"),
+    youtubeUrl,
+  ];
+}
+
+export function classifyYtDlpFailure(
+  stderr: string,
+): YoutubeImportServiceError {
+  const normalizedError = stderr.toLowerCase();
+  const diagnostic = summarizeYtDlpDiagnostic(stderr);
+
+  if (
+    normalizedError.includes("does not pass filter") ||
+    normalizedError.includes("larger than max-filesize")
+  ) {
+    return new YoutubeImportServiceError(
+      "Use a YouTube video shorter than 15 minutes.",
+      413,
+      diagnostic,
+    );
+  }
+
+  if (
+    normalizedError.includes("sign in to confirm") ||
+    normalizedError.includes("not a bot") ||
+    normalizedError.includes("login_required") ||
+    normalizedError.includes("use --cookies")
+  ) {
+    return new YoutubeImportServiceError(
+      "YouTube requires sign-in or human verification for this video.",
+      422,
+      diagnostic,
+    );
+  }
+
+  if (
+    normalizedError.includes("video unavailable") ||
+    normalizedError.includes("private video") ||
+    normalizedError.includes("members-only") ||
+    normalizedError.includes("has been removed")
+  ) {
+    return new YoutubeImportServiceError(
+      "This YouTube video is private, restricted, or unavailable.",
+      422,
+      diagnostic,
+    );
+  }
+
+  if (
+    normalizedError.includes("failed to resolve") ||
+    normalizedError.includes("temporary failure in name resolution") ||
+    normalizedError.includes("connection timed out") ||
+    normalizedError.includes("network is unreachable")
+  ) {
+    return new YoutubeImportServiceError(
+      "Unable to reach YouTube from this server.",
+      502,
+      diagnostic,
+    );
+  }
+
+  if (
+    normalizedError.includes("no supported javascript runtime") ||
+    normalizedError.includes("javascript challenge") ||
+    normalizedError.includes("signature solving failed")
+  ) {
+    return new YoutubeImportServiceError(
+      "YouTube challenge processing failed on this server.",
+      503,
+      diagnostic,
+    );
+  }
+
+  if (
+    normalizedError.includes("requested format is not available") ||
+    normalizedError.includes("no video formats found") ||
+    normalizedError.includes("only images are available")
+  ) {
+    return new YoutubeImportServiceError(
+      "YouTube did not provide a usable audio format for this video.",
+      422,
+      diagnostic,
+    );
+  }
+
+  return new YoutubeImportServiceError(
+    "Unable to import this YouTube video. It may be private, restricted, or unavailable.",
+    502,
+    diagnostic,
+  );
+}
+
+function summarizeYtDlpDiagnostic(stderr: string): string | undefined {
+  const sanitized = stderr
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "[url]")
+    .replace(
+      /(--cookies(?:-from-browser)?(?:=|\s+))\S+/gi,
+      "$1[redacted]",
+    )
+    .replace(
+      /\/(?:private\/)?tmp\/run-tempo-youtube-[^\s"'<>]+/g,
+      "[workdir]",
+    );
+  const lines = sanitized
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const importantLines = lines.filter((line) => /(?:error|warning):/i.test(line));
+  const selectedLines = (importantLines.length > 0 ? importantLines : lines).slice(
+    -8,
+  );
+  const diagnostic = selectedLines.join(" | ").slice(0, MAX_DIAGNOSTIC_LENGTH);
+
+  return diagnostic || undefined;
 }
 
 function resolveYtDlpExecutable(): string {

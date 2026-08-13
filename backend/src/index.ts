@@ -85,6 +85,10 @@ app.post("/api/youtube/import", async (req, res) => {
     console.error("YouTube import failed", {
       errorName: error instanceof Error ? error.name : "UnknownError",
       message: error instanceof Error ? error.message : String(error),
+      diagnostic:
+        error instanceof YoutubeImportServiceError
+          ? error.diagnostic
+          : undefined,
     });
     res.status(status).json({ error: message });
   }
