@@ -1,11 +1,6 @@
 node_modules/
 .venv/
 dist/
-dist-verify/
-dist-check2/
-dist-check3/
-dist-check4/
-dist-check5/
 .env
 .env.*
 !.env.example
@@ -17,3 +12,10 @@ vite.config.d.ts
 # Local-only product video production assets
 /docs/storyboard/
 /docs/storyboard-*/
+
+# Local-only video assets
+/docs/clips/
+/video/
+
+# Local agent settings
+/.claude
