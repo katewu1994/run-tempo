@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -91,7 +91,7 @@ async function runYtDlp(youtubeUrl: string, workDir: string): Promise<void> {
   const args = buildYtDlpArgs(
     youtubeUrl,
     workDir,
-    resolveYtDlpCookiesPath(),
+    await prepareYtDlpCookiesFile(workDir),
   );
 
   await new Promise<void>((resolve, reject) => {
@@ -303,8 +303,11 @@ function resolveYtDlpExecutable(): string {
   return localExecutable ?? "yt-dlp";
 }
 
-function resolveYtDlpCookiesPath(): string | undefined {
-  const configuredPath = process.env.YT_DLP_COOKIES_PATH?.trim();
+export async function prepareYtDlpCookiesFile(
+  workDir: string,
+  configuredCookiesPath = process.env.YT_DLP_COOKIES_PATH,
+): Promise<string | undefined> {
+  const configuredPath = configuredCookiesPath?.trim();
   if (!configuredPath) {
     return undefined;
   }
@@ -316,7 +319,18 @@ function resolveYtDlpCookiesPath(): string | undefined {
     );
   }
 
-  return configuredPath;
+  const writableCookiesPath = join(workDir, "cookies.txt");
+
+  try {
+    await copyFile(configuredPath, writableCookiesPath);
+  } catch {
+    throw new YoutubeImportServiceError(
+      "YouTube authentication is configured but unavailable on this server.",
+      503,
+    );
+  }
+
+  return writableCookiesPath;
 }
 
 async function readVideoTitle(infoPath: string | null): Promise<string | null> {

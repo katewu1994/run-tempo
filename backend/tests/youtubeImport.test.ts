@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   buildYtDlpArgs,
   classifyYtDlpFailure,
+  prepareYtDlpCookiesFile,
 } from "../src/youtubeImport.js";
 
 test("enables the bundled Node runtime for YouTube challenges", () => {
@@ -41,6 +45,27 @@ test("does not require YouTube cookies for local development", () => {
   );
 
   assert.equal(args.includes("--cookies"), false);
+});
+
+test("copies mounted YouTube cookies to a writable import directory", async () => {
+  const sourceDir = await mkdtemp(join(tmpdir(), "run-tempo-cookie-source-"));
+  const workDir = await mkdtemp(join(tmpdir(), "run-tempo-cookie-work-"));
+  const sourcePath = join(sourceDir, "cookies.txt");
+  const cookieContents = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\ttest\tvalue\n";
+
+  try {
+    await writeFile(sourcePath, cookieContents);
+
+    const copiedPath = await prepareYtDlpCookiesFile(workDir, sourcePath);
+
+    assert.equal(copiedPath, join(workDir, "cookies.txt"));
+    assert.equal(await readFile(copiedPath, "utf8"), cookieContents);
+  } finally {
+    await Promise.all([
+      rm(sourceDir, { recursive: true, force: true }),
+      rm(workDir, { recursive: true, force: true }),
+    ]);
+  }
 });
 
 test("classifies YouTube human-verification failures without logging URLs", () => {
