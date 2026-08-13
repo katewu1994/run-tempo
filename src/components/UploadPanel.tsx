@@ -36,7 +36,7 @@ export function UploadPanel({
   const [youtubeUrl, setYoutubeUrl] = useState("");
   const [youtubeError, setYoutubeError] = useState<string | null>(null);
   const [isImportingYoutube, setIsImportingYoutube] = useState(false);
-  const [activeSource, setActiveSource] = useState<ImportSource>("youtube");
+  const [activeSource, setActiveSource] = useState<ImportSource>("local");
 
   useEffect(
     () => () => {
@@ -86,23 +86,6 @@ export function UploadPanel({
 
       <div className="source-tabs" role="tablist" aria-label={copy.sourceAria}>
         <button
-          id="youtube-source-tab"
-          type="button"
-          role="tab"
-          aria-selected={activeSource === "youtube"}
-          aria-controls="youtube-source-panel"
-          className={activeSource === "youtube" ? "active" : ""}
-          onClick={() => setActiveSource("youtube")}
-        >
-          <span className="source-tab-icon youtube" aria-hidden="true">
-            <Youtube size={20} />
-          </span>
-          <span>
-            <strong>{copy.tabs.youtube}</strong>
-            <small>{copy.tabs.youtubeHint}</small>
-          </span>
-        </button>
-        <button
           id="local-source-tab"
           type="button"
           role="tab"
@@ -117,6 +100,23 @@ export function UploadPanel({
           <span>
             <strong>{copy.tabs.local}</strong>
             <small>{copy.tabs.localHint}</small>
+          </span>
+        </button>
+        <button
+          id="youtube-source-tab"
+          type="button"
+          role="tab"
+          aria-selected={activeSource === "youtube"}
+          aria-controls="youtube-source-panel"
+          className={activeSource === "youtube" ? "active" : ""}
+          onClick={() => setActiveSource("youtube")}
+        >
+          <span className="source-tab-icon youtube" aria-hidden="true">
+            <Youtube size={20} />
+          </span>
+          <span>
+            <strong>{copy.tabs.youtube}</strong>
+            <small>{copy.tabs.youtubeHint}</small>
           </span>
         </button>
       </div>
