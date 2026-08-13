@@ -12,6 +12,10 @@ import type {
 
 const DEFAULT_MODEL = "gpt-5.6-terra";
 const RESPONSES_API_URL = "https://api.openai.com/v1/responses";
+const OPENAI_REQUEST_TIMEOUT_MS = readPositiveInteger(
+  process.env.OPENAI_REQUEST_TIMEOUT_MS,
+  60_000,
+);
 
 const SYSTEM_INSTRUCTION = `
 You are the Run Tempo Mix Planner, an agentic running audio generator.
@@ -199,42 +203,98 @@ async function callOpenAI(
   model: string,
   prompt: string,
 ): Promise<unknown> {
-  const response = await fetch(
-    process.env.OPENAI_BASE_URL?.trim() || RESPONSES_API_URL,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model,
-        reasoning: { effort: "low" },
-        instructions: SYSTEM_INSTRUCTION,
-        input: prompt,
-        text: {
-          verbosity: "low",
-          format: {
-            type: "json_schema",
-            name: "run_tempo_mix_plan",
-            strict: true,
-            schema: jsonSchema,
-          },
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  let response: Response;
+
+  try {
+    response = await runWithOpenAITimeout(
+      fetch(process.env.OPENAI_BASE_URL?.trim() || RESPONSES_API_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
         },
+        body: JSON.stringify({
+          model,
+          reasoning: { effort: "low" },
+          instructions: SYSTEM_INSTRUCTION,
+          input: prompt,
+          text: {
+            verbosity: "low",
+            format: {
+              type: "json_schema",
+              name: "run_tempo_mix_plan",
+              strict: true,
+              schema: jsonSchema,
+            },
+          },
+        }),
+        signal: controller.signal,
       }),
-    },
-  );
-
-  if (!response.ok) {
-    const detail = (await response.text()).trim();
-    throw new OpenAIConfigurationError(
-      `OpenAI Responses API request failed: ${response.status} ${response.statusText}${
-        detail ? `: ${detail}` : ""
-      }`,
+      OPENAI_REQUEST_TIMEOUT_MS,
+      controller,
+      `OpenAI Responses API request timed out after ${OPENAI_REQUEST_TIMEOUT_MS}ms.`,
     );
-  }
 
-  return response.json();
+    if (!response.ok) {
+      const detail = await runWithOpenAITimeout(
+        response.text().then((text) => text.trim()),
+        remainingOpenAIRequestTimeout(startedAt),
+        controller,
+        `OpenAI Responses API request timed out after ${OPENAI_REQUEST_TIMEOUT_MS}ms.`,
+      );
+      throw new OpenAIConfigurationError(
+        `OpenAI Responses API request failed: ${response.status} ${response.statusText}${
+          detail ? `: ${detail}` : ""
+        }`,
+      );
+    }
+
+    return await runWithOpenAITimeout(
+      response.json(),
+      remainingOpenAIRequestTimeout(startedAt),
+      controller,
+      `OpenAI Responses API request timed out after ${OPENAI_REQUEST_TIMEOUT_MS}ms.`,
+    );
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new OpenAIConfigurationError(
+        `OpenAI Responses API request timed out after ${OPENAI_REQUEST_TIMEOUT_MS}ms.`,
+      );
+    }
+    throw error;
+  }
+}
+
+function runWithOpenAITimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  controller: AbortController,
+  timeoutMessage: string,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timeoutId = setTimeout(() => {
+      controller.abort();
+      reject(new OpenAIConfigurationError(timeoutMessage));
+    }, timeoutMs);
+
+    operation.then(
+      (value) => {
+        clearTimeout(timeoutId);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timeoutId);
+        reject(error);
+      },
+    );
+  });
+}
+
+function remainingOpenAIRequestTimeout(startedAt: number): number {
+  const elapsedMs = Date.now() - startedAt;
+  return Math.max(1, OPENAI_REQUEST_TIMEOUT_MS - elapsedMs);
 }
 
 function buildUserPrompt(input: PlannerInput): string {
@@ -378,4 +438,9 @@ function parseJsonResponse(text: string): unknown {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readPositiveInteger(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }

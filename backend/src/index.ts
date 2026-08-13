@@ -30,11 +30,32 @@ import {
   YoutubeImportServiceError,
 } from "./youtubeImport.js";
 import { createBasicAuthMiddleware } from "./basicAuth.js";
+import {
+  createConcurrencyLimiter,
+  createFixedWindowRateLimit,
+  createReleaseOnce,
+  readPositiveInteger,
+} from "./requestLimits.js";
 
 const PORT = Number(process.env.PORT ?? 8080);
 const SERVICE_NAME = "run-tempo-planner";
+const youtubeImportRateLimit = createFixedWindowRateLimit({
+  maxRequests: readPositiveInteger(process.env.YOUTUBE_IMPORT_RATE_LIMIT, 5),
+  windowMs: readPositiveInteger(
+    process.env.YOUTUBE_IMPORT_RATE_WINDOW_MS,
+    15 * 60 * 1000,
+  ),
+  message: "Too many YouTube import requests. Try again later.",
+});
+const youtubeImportConcurrency = createConcurrencyLimiter(
+  readPositiveInteger(process.env.YOUTUBE_IMPORT_CONCURRENCY, 2),
+);
 
 const app = express();
+
+if (process.env.NODE_ENV === "production") {
+  app.set("trust proxy", 1);
+}
 
 app.use(createBasicAuthMiddleware());
 app.use(cors(getCorsOptionsDelegate()));
@@ -56,17 +77,33 @@ app.get("/api/openai/status", async (_req, res) => {
   res.json(status);
 });
 
-app.post("/api/youtube/import", async (req, res) => {
+app.post("/api/youtube/import", youtubeImportRateLimit, async (req, res) => {
+  let releaseImportSlot: (() => void) | null = null;
+
   try {
     const youtubeUrl = parseYoutubeUrl(req.body?.url);
-    const importedAudio = await importYoutubeAudio(youtubeUrl);
+    releaseImportSlot = youtubeImportConcurrency.tryAcquire();
 
+    if (!releaseImportSlot) {
+      res.setHeader("Retry-After", "5");
+      res.status(503).json({
+        error: "YouTube importing is busy. Try again shortly.",
+      });
+      return;
+    }
+
+    const importedAudio = await importYoutubeAudio(youtubeUrl);
     res.setHeader("Content-Type", "audio/mpeg");
     res.setHeader(
       "X-Audio-Filename",
       encodeURIComponent(importedAudio.fileName),
     );
+    const acquiredImportSlot = releaseImportSlot;
+    const releaseAfterSend = createReleaseOnce(acquiredImportSlot);
+
     res.sendFile(importedAudio.filePath, (sendError) => {
+      releaseAfterSend();
+
       void importedAudio.cleanup().catch((cleanupError) => {
         console.error("Unable to clean up YouTube import", cleanupError);
       });
@@ -75,6 +112,7 @@ app.post("/api/youtube/import", async (req, res) => {
         res.status(500).json({ error: "Unable to send imported audio." });
       }
     });
+    releaseImportSlot = null;
   } catch (error) {
     const status = error instanceof YoutubeImportServiceError ? error.status : 500;
     const message =
@@ -91,6 +129,8 @@ app.post("/api/youtube/import", async (req, res) => {
           : undefined,
     });
     res.status(status).json({ error: message });
+  } finally {
+    releaseImportSlot?.();
   }
 });
 
