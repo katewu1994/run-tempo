@@ -7,7 +7,7 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   lookupCoverArt,
   type CoverArtCandidate,
@@ -22,10 +22,11 @@ import type { AppCopy } from "../i18n";
 
 type ExportPanelProps = {
   disabled: boolean;
+  active: boolean;
   defaultTitle: string;
   targetBpm: number;
   copy: AppCopy["exportPanel"];
-  onExport: (metadata: WavMetadata) => Promise<void>;
+  onExport: (metadata: WavMetadata, signal: AbortSignal) => Promise<void>;
 };
 
 const COVER_COLOR_OPTIONS = [
@@ -45,6 +46,7 @@ const COVER_COLOR_OPTIONS = [
 
 export function ExportPanel({
   disabled,
+  active,
   defaultTitle,
   targetBpm,
   copy,
@@ -64,76 +66,57 @@ export function ExportPanel({
   >("idle");
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
-  const customArtworkUrl = useMemo(
-    () => (customArtwork ? URL.createObjectURL(customArtwork) : null),
-    [customArtwork],
-  );
+  const [customArtworkUrl, setCustomArtworkUrl] = useState<string | null>(null);
+  const exportRef = useRef<AbortController | null>(null);
+  const lookupRef = useRef<AbortController | null>(null);
+
+  useLayoutEffect(() => {
+    if (!active) {
+      setIsExporting(false);
+      setLookupStatus((status) => status === "searching" ? "idle" : status);
+    }
+    return () => {
+      exportRef.current?.abort();
+      lookupRef.current?.abort();
+    };
+  }, [active]);
 
   useEffect(() => {
-    setTitle(defaultTitle);
-    setArtist("");
-    setAlbum("");
-    setCandidates([]);
-    setSelectedCandidate(null);
-    setCustomArtwork(null);
-    setCoverHue(267);
-    setIsColorPickerOpen(false);
-    setLookupStatus("idle");
-    setExportError(null);
-  }, [defaultTitle]);
-
-  useEffect(
-    () => () => {
-      if (customArtworkUrl) {
-        URL.revokeObjectURL(customArtworkUrl);
-      }
-    },
-    [customArtworkUrl],
-  );
-
-  useEffect(() => {
-    const normalizedArtist = artist.trim();
-    const normalizedAlbum = album.trim();
-
-    if (!normalizedArtist || !normalizedAlbum || customArtwork) {
-      setLookupStatus("idle");
-      setCandidates([]);
-      setSelectedCandidate(null);
+    if (!customArtwork) {
+      setCustomArtworkUrl(null);
       return;
     }
+    const url = URL.createObjectURL(customArtwork);
+    setCustomArtworkUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [customArtwork]);
 
+  function resetLookup() {
+    lookupRef.current?.abort();
+    setLookupStatus("idle");
+    setCandidates([]);
+    setSelectedCandidate(null);
+  }
+
+  async function findAlbumCover() {
+    resetLookup();
     const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
-      setLookupStatus("searching");
-      setCandidates([]);
-      setSelectedCandidate(null);
-
-      try {
-        const matches = await lookupCoverArt(
-          normalizedArtist,
-          normalizedAlbum,
-          controller.signal,
-        );
-
-        if (controller.signal.aborted) {
-          return;
-        }
-
-        setCandidates(matches);
-        setSelectedCandidate(matches[0] ?? null);
-        setLookupStatus(matches.length > 0 ? "found" : "empty");
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          setLookupStatus("error");
-        }
-      }
-    }, 700);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [album, artist, customArtwork]);
+    lookupRef.current = controller;
+    setLookupStatus("searching");
+    try {
+      const matches = await lookupCoverArt(
+        artist.trim(),
+        album.trim(),
+        withCoverDeadline(controller.signal),
+      );
+      if (controller.signal.aborted) return;
+      setCandidates(matches);
+      setSelectedCandidate(matches[0] ?? null);
+      setLookupStatus(matches.length > 0 ? "found" : "empty");
+    } catch {
+      if (!controller.signal.aborted) setLookupStatus("error");
+    }
+  }
 
   const artworkPreviewUrl = customArtworkUrl ?? selectedCandidate?.imageUrl ?? null;
   const lookupMessage = getLookupMessage(lookupStatus, copy);
@@ -156,6 +139,8 @@ export function ExportPanel({
   );
 
   const handleExport = async () => {
+    const controller = new AbortController();
+    exportRef.current = controller;
     setIsExporting(true);
     setExportError(null);
 
@@ -164,19 +149,23 @@ export function ExportPanel({
         customArtwork,
         selectedCandidate,
         generatedCoverInput,
+        controller.signal,
       );
+      if (controller.signal.aborted) return;
       await onExport({
         title: resolvedTitle,
         artist: artist.trim() || undefined,
         album: album.trim() || undefined,
         artwork,
-      });
+      }, controller.signal);
     } catch {
-      setExportError(copy.exportFailed);
+      if (!controller.signal.aborted) setExportError(copy.exportFailed);
     } finally {
-      setIsExporting(false);
+      if (!controller.signal.aborted) setIsExporting(false);
     }
   };
+
+  if (!active) return null;
 
   return (
     <section className="panel export-panel" aria-labelledby="export-title">
@@ -227,9 +216,12 @@ export function ExportPanel({
               <input
                 className="sr-only"
                 type="file"
+                disabled={isExporting}
                 accept="image/jpeg,image/png"
                 onChange={(event) => {
                   const file = event.target.files?.[0] ?? null;
+                  if (!file) return;
+                  resetLookup();
                   setCustomArtwork(file);
                   setExportError(null);
                   event.currentTarget.value = "";
@@ -242,6 +234,7 @@ export function ExportPanel({
                   type="button"
                   className="secondary-action cover-color-trigger"
                   aria-expanded={isColorPickerOpen}
+                  disabled={isExporting}
                   aria-controls="cover-color-palette"
                   aria-label={copy.coverColor}
                   title={copy.coverColor}
@@ -262,6 +255,7 @@ export function ExportPanel({
                       {COVER_COLOR_OPTIONS.map((option) => (
                         <button
                           key={option.key}
+                          disabled={isExporting}
                           type="button"
                           className={coverHue === option.hue ? "selected" : ""}
                           style={{ "--swatch-hue": option.hue } as CSSProperties}
@@ -283,11 +277,10 @@ export function ExportPanel({
               <button
                 type="button"
                 className="secondary-action"
+                disabled={isExporting}
                 onClick={() => {
                   setCustomArtwork(null);
-                  setSelectedCandidate(null);
-                  setCandidates([]);
-                  setLookupStatus("idle");
+                  resetLookup();
                 }}
               >
                 <X size={16} aria-hidden="true" />
@@ -309,6 +302,7 @@ export function ExportPanel({
               <span>{copy.songTitle}</span>
               <input
                 type="text"
+                disabled={isExporting}
                 value={title}
                 maxLength={200}
                 placeholder={copy.songTitlePlaceholder}
@@ -319,20 +313,28 @@ export function ExportPanel({
               <span>{copy.artist}</span>
               <input
                 type="text"
+                disabled={isExporting}
                 value={artist}
                 maxLength={200}
                 placeholder={copy.artistPlaceholder}
-                onChange={(event) => setArtist(event.target.value)}
+                onChange={(event) => {
+                  resetLookup();
+                  setArtist(event.target.value);
+                }}
               />
             </label>
             <label className="export-field">
               <span>{copy.album}</span>
               <input
                 type="text"
+                disabled={isExporting}
                 value={album}
                 maxLength={200}
                 placeholder={copy.albumPlaceholder}
-                onChange={(event) => setAlbum(event.target.value)}
+                onChange={(event) => {
+                  resetLookup();
+                  setAlbum(event.target.value);
+                }}
               />
             </label>
           </div>
@@ -345,11 +347,19 @@ export function ExportPanel({
             )}
             <div>
               <strong>{copy.autoCoverTitle}</strong>
-              <span className={`cover-lookup-status ${lookupStatus}`}>
-                {lookupMessage ?? copy.autoCoverHint}
+              <span role="status" className={`cover-lookup-status ${lookupStatus}`}>
+                {customArtwork ? copy.removeBeforeLookup : lookupMessage ?? copy.autoCoverHint}
               </span>
             </div>
           </div>
+          <button
+            type="button"
+            className="secondary-action"
+            disabled={!artist.trim() || !album.trim() || !!customArtwork || isExporting || lookupStatus === "searching"}
+            onClick={() => void findAlbumCover()}
+          >
+            {copy.findCover}
+          </button>
         </section>
       </div>
 
@@ -358,6 +368,7 @@ export function ExportPanel({
           {candidates.map((candidate) => (
             <button
               key={candidate.releaseGroupId}
+              disabled={isExporting}
               type="button"
               className={
                 candidate.releaseGroupId === selectedCandidate?.releaseGroupId
@@ -393,14 +404,16 @@ export function ExportPanel({
         <button
           type="button"
           className="primary-action"
-          disabled={disabled || isExporting}
+          disabled={disabled || isExporting || lookupStatus === "searching"}
           onClick={() => void handleExport()}
         >
           <Download size={18} />
           {isExporting ? copy.exporting : copy.action}
         </button>
       </div>
-      {exportError ? <p className="error-text">{exportError}</p> : null}
+      <div role="alert">
+        {exportError ? <p className="error-text">{exportError}</p> : null}
+      </div>
     </section>
   );
 }
@@ -420,6 +433,7 @@ async function loadArtwork(
   customArtwork: File | null,
   candidate: CoverArtCandidate | null,
   generatedCoverInput: GeneratedCoverInput,
+  signal: AbortSignal,
 ): Promise<WavMetadata["artwork"]> {
   if (customArtwork) {
     return {
@@ -432,21 +446,19 @@ async function loadArtwork(
     return generateCoverArtwork(generatedCoverInput);
   }
 
-  try {
-    const response = await fetch(candidate.imageUrl);
+  const response = await fetch(candidate.imageUrl, { signal: withCoverDeadline(signal) });
+  if (!response.ok) throw new Error("Unable to download selected cover art.");
+  const blob = await response.blob();
+  return {
+    data: new Uint8Array(await blob.arrayBuffer()),
+    mimeType: blob.type || "image/jpeg",
+  };
+}
 
-    if (!response.ok) {
-      throw new Error("Unable to download selected cover art.");
-    }
-
-    const blob = await response.blob();
-    return {
-      data: new Uint8Array(await blob.arrayBuffer()),
-      mimeType: blob.type || "image/jpeg",
-    };
-  } catch {
-    return generateCoverArtwork(generatedCoverInput);
-  }
+function withCoverDeadline(signal: AbortSignal): AbortSignal {
+  return typeof AbortSignal.any === "function" && typeof AbortSignal.timeout === "function"
+    ? AbortSignal.any([signal, AbortSignal.timeout(20_000)])
+    : signal;
 }
 
 function formatBpm(value: number): string {

@@ -8,11 +8,14 @@ import {
   Palette,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   createGeneratedCoverTheme,
   type GeneratedCoverInput,
 } from "../audio/generateCoverArt";
+import { audioBufferToWavBlob } from "../audio/exportWav";
+import type { TrackAudioMap } from "../audio/multiTrackTypes";
+import { renderExecutableMixPlan } from "../audio/renderExecutableMixPlan";
 import type { ExecutableMixPlan } from "../domain/mixTypes";
 import { formatDuration, formatSeconds } from "../utils/format";
 import {
@@ -26,7 +29,9 @@ const COVER_COLOR_OPTIONS = [267, 218, 176, 118, 30, 52, 2, 346, 294, 194, 148, 
 export type ExportRenderPhase = "mix" | "artwork" | "encode";
 
 type ExecutableMixPlanViewProps = {
+  active: boolean;
   executablePlan: ExecutableMixPlan;
+  trackAudioMap: TrackAudioMap;
   planModeLabel: string;
   planningDirectionLabel: string;
   copy: MultiTrackCopy["executable"];
@@ -44,7 +49,9 @@ export type MultiTrackExportSettings = {
 };
 
 export function ExecutableMixPlanView({
+  active,
   executablePlan,
+  trackAudioMap,
   planModeLabel,
   planningDirectionLabel,
   copy,
@@ -54,7 +61,9 @@ export function ExecutableMixPlanView({
   renderError,
   onExportWav,
 }: ExecutableMixPlanViewProps) {
-  const warnings = getRenderWarnings(executablePlan, copy);
+  const missingSec = executablePlan.totalDurationSec - getCoveredDurationSec(executablePlan);
+  const incomplete = missingSec > 0.001;
+  const warnings = getRenderWarnings(executablePlan, copy, missingSec);
   const defaultName = useMemo(
     () =>
       createMultiTrackDefaultName(
@@ -65,14 +74,12 @@ export function ExecutableMixPlanView({
     [executablePlan.totalDurationSec, planModeLabel, planningDirectionLabel],
   );
   const defaultFileName = `${defaultName}.wav`;
-  const [fileName, setFileName] = useState(defaultFileName);
+  const [customFileName, setFileName] = useState<string | null>(null);
+  const fileName = customFileName ?? defaultFileName;
   const [artworkFile, setArtworkFile] = useState<File | null>(null);
   const [coverHue, setCoverHue] = useState(218);
   const [isColorPickerOpen, setIsColorPickerOpen] = useState(false);
-  const artworkPreviewUrl = useMemo(
-    () => (artworkFile ? URL.createObjectURL(artworkFile) : null),
-    [artworkFile],
-  );
+  const [artworkPreviewUrl, setArtworkPreviewUrl] = useState<string | null>(null);
   const resolvedFileName = normalizeMultiTrackWavFileName(
     fileName,
     defaultFileName,
@@ -102,20 +109,12 @@ export function ExecutableMixPlanView({
     : -1;
 
   useEffect(() => {
-    setFileName(defaultFileName);
-    setArtworkFile(null);
-    setCoverHue(218);
-    setIsColorPickerOpen(false);
-  }, [defaultFileName]);
-
-  useEffect(
-    () => () => {
-      if (artworkPreviewUrl) {
-        URL.revokeObjectURL(artworkPreviewUrl);
-      }
-    },
-    [artworkPreviewUrl],
-  );
+    const url = artworkFile ? URL.createObjectURL(artworkFile) : null;
+    setArtworkPreviewUrl(url);
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [artworkFile]);
 
   return (
     <section
@@ -156,6 +155,10 @@ export function ExecutableMixPlanView({
           ))}
         </div>
       ) : null}
+
+      {active && !isRendering && !incomplete && (
+        <MixExcerpt executablePlan={executablePlan} trackAudioMap={trackAudioMap} copy={copy} />
+      )}
 
       <section
         className="multi-export-editor"
@@ -329,7 +332,7 @@ export function ExecutableMixPlanView({
         <button
           type="button"
           className="primary-action"
-          disabled={isRendering}
+          disabled={isRendering || incomplete}
           onClick={() =>
             onExportWav({
               fileName: resolvedFileName,
@@ -352,6 +355,77 @@ export function ExecutableMixPlanView({
   );
 }
 
+function MixExcerpt({
+  executablePlan,
+  trackAudioMap,
+  copy,
+}: Pick<ExecutableMixPlanViewProps, "executablePlan" | "trackAudioMap" | "copy">) {
+  const [index, setIndex] = useState("");
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  useEffect(() => {
+    const audio = audioRef.current;
+    return () => audio?.pause();
+  }, [url]);
+
+  useEffect(() => {
+    setUrl(null);
+    setFailed(false);
+    if (!index) return;
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    async function prepare() {
+      const block = executablePlan.blocks[Number(index)];
+      const durationSec = Math.min(20, executablePlan.totalDurationSec);
+      const startSec = Math.min(
+        Math.max(0, block.mixStartSec - 5),
+        executablePlan.totalDurationSec - durationSec,
+      );
+      const sampleRate = trackAudioMap[block.trackId].sampleRate;
+      const buffer = await renderExecutableMixPlan({
+        plan: executablePlan,
+        trackAudioMap,
+        audioContext: new OfflineAudioContext(2, 1, sampleRate),
+        excerpt: { startSec, durationSec },
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      objectUrl = URL.createObjectURL(audioBufferToWavBlob(buffer));
+      setUrl(objectUrl);
+    }
+    prepare().catch(() => {
+      if (!controller.signal.aborted) setFailed(true);
+    });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [index, executablePlan, trackAudioMap]);
+
+  return (
+    <div className="mix-excerpt">
+      <label htmlFor="mix-excerpt-point">{copy.excerptLabel}</label>
+      <select id="mix-excerpt-point" value={index} onChange={(event) => {
+        setUrl(null);
+        setFailed(false);
+        setIndex(event.currentTarget.value);
+      }}>
+        <option value="">{copy.excerptChoose}</option>
+        {executablePlan.blocks.map((block, i) => (
+          <option key={block.blockId} value={i}>
+            {formatDuration(block.mixStartSec)} · {copy.headers.track} {i + 1} · {block.targetCadence} SPM
+          </option>
+        ))}
+      </select>
+      <span role="status">
+        {failed ? copy.excerptError : index && !url ? copy.preparingPreview : url ? copy.excerptReady : ""}
+      </span>
+      {url && <audio ref={audioRef} controls src={url} aria-label={copy.excerptLabel} />}
+    </div>
+  );
+}
+
 function formatCoverDuration(totalDurationSec: number): string {
   const minutes = Math.round((totalDurationSec / 60) * 10) / 10;
   return `${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} min`;
@@ -360,22 +434,20 @@ function formatCoverDuration(totalDurationSec: number): string {
 function getRenderWarnings(
   executablePlan: ExecutableMixPlan,
   copy: MultiTrackCopy["executable"],
+  missingDurationSec: number,
 ): string[] {
   const skipStretchCount = executablePlan.blocks.filter(
     (block) => block.stretchDecision === "skip_stretch",
   ).length;
-  const coveredDurationSec = getCoveredDurationSec(executablePlan);
-  const missingDurationSec = Math.max(
-    0,
-    executablePlan.totalDurationSec - coveredDurationSec,
-  );
   const warnings: string[] = [];
+  const adjusted = executablePlan.blocks.filter((block) => block.stretchDecision === "safe_stretch");
+  if (adjusted.length) warnings.push(copy.warnings.safeStretch(adjusted.length));
 
   if (skipStretchCount > 0) {
     warnings.push(copy.warnings.skipStretch(skipStretchCount));
   }
 
-  if (missingDurationSec > 0.05) {
+  if (missingDurationSec > 0.001) {
     warnings.push(copy.warnings.unfilledDuration(formatSeconds(missingDurationSec)));
   }
 

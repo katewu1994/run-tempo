@@ -18,15 +18,17 @@ type BpmPanelProps = {
   baseDetectedBpm: number | null;
   clickOptions: ClickTempoOption[];
   selectedRelation: ClickTempoRelation;
+  patternOverride: ClickTempoRelation | null;
   clickBpm: number | null;
   targetBpm: number;
   tempoRatio: number;
   copy: AppCopy["bpm"];
   isAuditioning: boolean;
   onDetectorChange: (source: BpmCandidateSource) => void;
-  onRelationChange: (relation: ClickTempoRelation) => void;
+  onRelationChange: (relation: ClickTempoRelation | null) => void;
   onTargetBpmChange: (value: number) => void;
   onAudition: () => void;
+  onManualBpm: (value: number) => void;
 };
 
 const TARGET_PRESETS = [170, 175, 180, 185, 190, 195];
@@ -40,6 +42,7 @@ export function BpmPanel({
   baseDetectedBpm,
   clickOptions,
   selectedRelation,
+  patternOverride,
   clickBpm,
   targetBpm,
   tempoRatio,
@@ -49,35 +52,28 @@ export function BpmPanel({
   onRelationChange,
   onTargetBpmChange,
   onAudition,
+  onManualBpm,
 }: BpmPanelProps) {
   const [targetDraft, setTargetDraft] = useState(String(targetBpm));
+  const [targetError, setTargetError] = useState(false);
   const basicOptions = clickOptions.filter((option) => !option.advanced);
   const advancedOptions = clickOptions.filter((option) => option.advanced);
   const isMatching = status === "loading" || status === "analyzing";
-  const isAutoMatched =
-    clickOptions.find((option) => option.relation === selectedRelation)
-      ?.recommended ?? false;
   const tempoSpeedLabel = getTempoSpeedLabel(tempoRatio, copy);
 
   useEffect(() => {
     setTargetDraft(String(targetBpm));
   }, [targetBpm]);
 
-  const commitTargetDraft = () => {
-    if (targetDraft === "" || targetDraft === ".") {
+  const commitTargetDraft = (input: HTMLInputElement) => {
+    if (!input.validity.valid || !Number.isFinite(input.valueAsNumber)) {
+      setTargetError(true);
       setTargetDraft(String(targetBpm));
       return;
     }
-
-    const value = Number(targetDraft);
-    if (!Number.isFinite(value)) {
-      setTargetDraft(String(targetBpm));
-      return;
-    }
-
-    const clamped = Math.max(MIN_TARGET_BPM, Math.min(MAX_TARGET_BPM, value));
-    onTargetBpmChange(clamped);
-    setTargetDraft(String(clamped));
+    setTargetError(false);
+    onTargetBpmChange(input.valueAsNumber);
+    setTargetDraft(String(input.valueAsNumber));
   };
 
   const renderRatioOptions = (options: ClickTempoOption[]) => (
@@ -86,6 +82,7 @@ export function BpmPanel({
         <button
           key={option.relation}
           type="button"
+          aria-pressed={option.relation === selectedRelation}
           className={option.relation === selectedRelation ? "active" : ""}
           onClick={() => onRelationChange(option.relation)}
         >
@@ -121,8 +118,13 @@ export function BpmPanel({
               <button
                 key={preset}
                 type="button"
+                aria-pressed={targetBpm === preset}
                 className={targetBpm === preset ? "active" : ""}
-                onClick={() => onTargetBpmChange(preset)}
+                onClick={() => {
+                  setTargetError(false);
+                  setTargetDraft(String(preset));
+                  onTargetBpmChange(preset);
+                }}
               >
                 {preset}
               </button>
@@ -134,31 +136,19 @@ export function BpmPanel({
               </span>
               <input
                 aria-label={copy.customTargetAria}
-                type="text"
+                type="number"
                 inputMode="decimal"
-                placeholder="183"
+                min={MIN_TARGET_BPM}
+                max={MAX_TARGET_BPM}
+                step="0.1"
+                required
+                aria-describedby="target-cadence-hint"
                 value={targetDraft}
                 onChange={(event) => {
-                  const rawValue = event.target.value;
-                  if (!/^\d*\.?\d*$/.test(rawValue)) {
-                    return;
-                  }
-
-                  setTargetDraft(rawValue);
-                  if (rawValue === "" || rawValue === "." || rawValue.endsWith(".")) {
-                    return;
-                  }
-
-                  const value = Number(rawValue);
-                  if (
-                    Number.isFinite(value) &&
-                    value >= MIN_TARGET_BPM &&
-                    value <= MAX_TARGET_BPM
-                  ) {
-                    onTargetBpmChange(value);
-                  }
+                  setTargetError(false);
+                  setTargetDraft(event.currentTarget.value);
                 }}
-                onBlur={commitTargetDraft}
+                onBlur={(event) => commitTargetDraft(event.currentTarget)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") {
                     event.currentTarget.blur();
@@ -168,7 +158,8 @@ export function BpmPanel({
               <small>BPM</small>
             </label>
           </div>
-          <p className="field-hint">{copy.targetRecommendationHint}</p>
+          <p className="field-hint" id="target-cadence-hint">{copy.targetRecommendationHint}</p>
+          <div role="status">{targetError ? <p className="error-text">{copy.invalidTarget(targetBpm)}</p> : null}</div>
         </section>
 
         <div
@@ -180,7 +171,7 @@ export function BpmPanel({
             <span>{copy.setupLabel}</span>
             {!isMatching && detectors.length > 0 ? (
               <div className="matched-setup-controls">
-                {isAutoMatched && clickBpm !== null ? (
+                {patternOverride === null && clickBpm !== null ? (
                   <span className="candidate-recommended">{copy.autoMatchedLabel}</span>
                 ) : null}
                 <label className="matched-model-select">
@@ -260,12 +251,48 @@ export function BpmPanel({
         </div>
       </div>
 
+      <details className="setup-adjustments" open={status === "failed"}>
+        <summary>{copy.manualLabel}</summary>
+        <form
+          className="setup-adjustments-content"
+          onSubmit={(event) => {
+            event.preventDefault();
+            onManualBpm(Number(new FormData(event.currentTarget).get("songBpm")));
+          }}
+        >
+          <label className="export-field">
+            <span>{copy.manualInput}</span>
+            <input
+              name="songBpm"
+              type="number"
+              inputMode="decimal"
+              min={40}
+              max={240}
+              step={0.1}
+              required
+              defaultValue={detectors.find((item) => item.source === "manual")?.bpm}
+            />
+          </label>
+          <button type="submit" className="secondary-action">
+            {isMatching ? copy.stopAnalysisAndApply : copy.applyManual}
+          </button>
+        </form>
+      </details>
+
       {detectors.length > 0 ? (
         <details className="setup-adjustments">
           <summary>{copy.adjustSetupLabel}</summary>
           <div className="setup-adjustments-content">
             <div className="field-group">
               <label>{copy.clickRatioLabel}</label>
+              <button
+                type="button"
+                className="secondary-action"
+                aria-pressed={patternOverride === null}
+                onClick={() => onRelationChange(null)}
+              >
+                {copy.automaticPattern}
+              </button>
               {renderRatioOptions(basicOptions)}
               {advancedOptions.length > 0 ? (
                 <details className="advanced-ratios">

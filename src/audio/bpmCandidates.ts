@@ -1,7 +1,8 @@
+import { getTempoRatio } from "./tempo";
 import type { SingleTrackBpmAnalysis } from "./singleTrackBpmTypes";
 
-export type BpmCandidateSource = "essentia" | "tempocnn" | "fallback";
-export type ClickTempoRelation = "1:1" | "3:2" | "2:1" | "3:1";
+export type BpmCandidateSource = "essentia" | "tempocnn" | "fallback" | "manual";
+export type ClickTempoRelation = "1:2" | "1:1" | "3:2" | "2:1" | "3:1";
 
 export type BpmCandidate = {
   value: number;
@@ -63,6 +64,7 @@ const CLICK_TEMPO_MULTIPLIERS: Array<{
   { multiplier: 2, relation: "2:1", advanced: false },
   { multiplier: 3, relation: "3:1", advanced: false },
   { multiplier: 3 / 2, relation: "3:2", advanced: true },
+  { multiplier: 1 / 2, relation: "1:2", advanced: true },
 ];
 
 const MIN_CLICK_BPM = 40;
@@ -163,15 +165,20 @@ export function getClickTempoOptions(
   }) => ({
     relation,
     multiplier,
-    bpm: normalizeBpm(baseBpm * multiplier),
+    bpm: baseBpm * multiplier,
     advanced,
     recommended: false,
   })).filter(
-    (option) => option.bpm >= MIN_CLICK_BPM && option.bpm <= MAX_CLICK_BPM,
+    (option) =>
+      option.bpm >= MIN_CLICK_BPM &&
+      option.bpm <= MAX_CLICK_BPM &&
+      getTempoRatio(option.bpm, targetBpm) === targetBpm / option.bpm,
   );
+  // Resampling shifts pitch by log2(speed) octaves. Minimize that shift.
+  const pitchShift = (option: ClickTempoOption) => Math.abs(Math.log2(targetBpm / option.bpm));
   const recommended = options.reduce<ClickTempoOption | null>(
     (closest, option) =>
-      !closest || Math.abs(option.bpm - targetBpm) < Math.abs(closest.bpm - targetBpm)
+      !closest || pitchShift(option) < pitchShift(closest)
         ? option
         : closest,
     null,
@@ -233,7 +240,7 @@ export function getClickTempoBpm(
     return null;
   }
 
-  const bpm = normalizeBpm(baseBpm * option.multiplier);
+  const bpm = baseBpm * option.multiplier;
   return bpm >= MIN_CLICK_BPM && bpm <= MAX_CLICK_BPM ? bpm : null;
 }
 

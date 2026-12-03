@@ -3,7 +3,6 @@ import {
   ChevronLeft,
   ChevronRight,
   ShieldCheck,
-  Sparkles,
   Square,
 } from "lucide-react";
 import { analyzeSingleTrackBpm } from "./audio/analyzeSingleTrackBpm";
@@ -19,15 +18,16 @@ import {
 import { decodeAudioFile } from "./audio/decodeAudio";
 import { extractRawEnergyFeatures } from "./audio/extractEnergyFeatures";
 import {
-  audioBufferToWavBlob,
+  encodeWav,
   createWavFileName,
   type WavMetadata,
 } from "./audio/exportWav";
 import { createMetronomeBuffer } from "./audio/metronome";
-import { copyAudioBufferSlice, mixAudio } from "./audio/mix";
+import { mixAudio } from "./audio/mix";
 import { getTempoRatio, resampleTempo } from "./audio/tempo";
 import type { SingleTrackBpmAnalysis } from "./audio/singleTrackBpmTypes";
 import type { LoadedAudio, MetronomeSettings } from "./audio/types";
+import type { RunningPlanSettings } from "./domain/runningPlanBuilder";
 import { BpmPanel } from "./components/BpmPanel";
 import { ExportPanel } from "./components/ExportPanel";
 import {
@@ -36,12 +36,8 @@ import {
 import { PreviewPanel } from "./components/PreviewPanel";
 import { UploadPanel } from "./components/UploadPanel";
 import { WorkflowGuide, type FlowStep } from "./components/WorkflowGuide";
+import SiteHeader from "./components/SiteHeader";
 import { APP_COPY, type AppCopy } from "./i18n";
-import {
-  getPlannerApiStatus,
-  PLANNER_API_BASE_URL,
-  type PlannerApiStatus,
-} from "./planning/plannerClient";
 import { downloadBlob } from "./utils/downloadBlob";
 import {
   loadSingleTrackSessionSettings,
@@ -52,7 +48,6 @@ type AnalysisStatus = "idle" | "loading" | "analyzing" | "complete" | "failed";
 type PlaybackMode = "idle" | "mix";
 type ErrorKey = keyof AppCopy["errors"];
 type AppMode = "single" | "multi";
-type GptApiConnectionState = "checking" | PlannerApiStatus["status"];
 
 type PlaybackHandle = {
   sources: AudioBufferSourceNode[];
@@ -67,53 +62,83 @@ const DECODE_TIMEOUT_ERROR = "decode-timeout";
 const ANALYSIS_TIMEOUT_ERROR = "analysis-timeout";
 const ANALYSIS_TIMEOUT_MS = 120000;
 
-function App() {
+function App({ active, playerBpm, playerPlan, onReturn }: {
+  active: boolean;
+  playerBpm: number;
+  playerPlan: RunningPlanSettings;
+  onReturn: () => void;
+}) {
+  const studioTitle = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (active) studioTitle.current?.focus({ preventScroll: true });
+  }, [active]);
   const audioContextRef = useRef<AudioContext | null>(null);
+  const playbackRequestRef = useRef(0);
   const playbackRef = useRef<PlaybackHandle | null>(null);
   const songGainNodeRef = useRef<GainNode | null>(null);
   const metronomeGainNodeRef = useRef<GainNode | null>(null);
   const analysisAbortRef = useRef<AbortController | null>(null);
   const analysisRequestIdRef = useRef(0);
-  const sessionSettingsRef = useRef(loadSingleTrackSessionSettings());
-  const targetBpmRef = useRef(sessionSettingsRef.current.targetBpm);
+  const decodeRequestRef = useRef(0);
+  const [decoding, setDecoding] = useState(false);
+  const [sessionSettings] = useState(loadSingleTrackSessionSettings);
+  const targetBpmRef = useRef(playerBpm);
   const [appMode, setAppMode] = useState<AppMode>("single");
+  const [multiVisited, setMultiVisited] = useState(false);
   const [loadedAudio, setLoadedAudio] = useState<LoadedAudio | null>(null);
   const [analysisStatus, setAnalysisStatus] = useState<AnalysisStatus>("idle");
   const [bpmAnalysis, setBpmAnalysis] = useState<SingleTrackBpmAnalysis | null>(null);
+  const [manualBpm, setManualBpm] = useState<number | null>(null);
   const [selectedDetector, setSelectedDetector] =
     useState<BpmCandidateSource | null>(null);
   const [preferredDetector, setPreferredDetector] =
     useState<BpmCandidateSource | null>(
-      sessionSettingsRef.current.preferredDetector,
+      sessionSettings.preferredDetector,
     );
+  const [patternOverride, setPatternOverride] = useState<ClickTempoRelation | null>(null);
   const [clickRelation, setClickRelation] =
     useState<ClickTempoRelation>("1:1");
-  const [targetBpm, setTargetBpm] = useState(
-    sessionSettingsRef.current.targetBpm,
-  );
+  const [targetBpm, setTargetBpm] = useState(playerBpm);
   const [masterGain, setMasterGain] = useState(
-    sessionSettingsRef.current.masterGain,
+    sessionSettings.masterGain,
   );
+  const [autoOffsetMs, setAutoOffsetMs] = useState<number | null>(null);
   const [metronomeSettings, setMetronomeSettings] = useState<MetronomeSettings>({
-    targetBpm: sessionSettingsRef.current.targetBpm,
-    volume: sessionSettingsRef.current.clickVolume,
-    clickStyle: sessionSettingsRef.current.clickStyle,
-    accentEvery: sessionSettingsRef.current.accentEvery,
+    targetBpm: playerBpm,
+    volume: sessionSettings.clickVolume,
+    clickStyle: sessionSettings.clickStyle,
+    accentEvery: sessionSettings.accentEvery,
     offsetMs: 0,
   });
   const [playbackMode, setPlaybackMode] = useState<PlaybackMode>("idle");
   const [errorKey, setErrorKey] = useState<ErrorKey | null>(null);
   const [currentStep, setCurrentStep] = useState(1);
-  const [gptApiConnection, setGptApiConnection] = useState<{
-    status: GptApiConnectionState;
-    model: string | null;
-  }>({ status: "checking", model: null });
+  const previousStep = useRef(1);
+  const stepTitleRef = useRef<HTMLHeadingElement | null>(null);
+
+  useEffect(() => {
+    if (appMode === "single" && previousStep.current !== currentStep) {
+      if (active) stepTitleRef.current?.focus();
+      previousStep.current = currentStep;
+    }
+  }, [active, appMode, currentStep]);
 
   const copy = APP_COPY;
   const error = errorKey ? copy.errors[errorKey] : null;
   const bpmDecision = useMemo(
-    () => getSingleTrackBpmDecision(bpmAnalysis),
-    [bpmAnalysis],
+    () => {
+      const decision = getSingleTrackBpmDecision(bpmAnalysis);
+      if (manualBpm !== null) {
+        decision.detectors.push({
+          source: "manual",
+          bpm: manualBpm,
+          comparisonScore: null,
+          recommended: false,
+        });
+      }
+      return decision;
+    },
+    [bpmAnalysis, manualBpm],
   );
   const selectedDetectorOption = useMemo(
     () =>
@@ -136,13 +161,13 @@ function App() {
   const flowSteps = useMemo(
     () =>
       getFlowSteps({
-        hasAudio: loadedAudio !== null,
-        hasSourceBpm: clickBpm !== null,
+        hasAudio: loadedAudio !== null && !decoding,
+        hasSourceBpm: clickBpm !== null && !decoding,
         playbackMode,
-        canExport,
+        canExport: canExport && !decoding,
         copy,
       }),
-    [canExport, clickBpm, copy, loadedAudio, playbackMode],
+    [canExport, clickBpm, copy, decoding, loadedAudio, playbackMode],
   );
   const isSingleTrackPlaying = playbackMode !== "idle";
   const isActivePlayback =
@@ -156,14 +181,6 @@ function App() {
     },
     [flowSteps],
   );
-  const goToStep = useCallback(
-    (stepNumber: number) => {
-      if (stepNumber >= 1 && stepNumber <= flowSteps.length && isStepUnlocked(stepNumber)) {
-        setCurrentStep(stepNumber);
-      }
-    },
-    [flowSteps.length, isStepUnlocked],
-  );
   const canGoNext = currentStep < flowSteps.length && isStepUnlocked(currentStep + 1);
 
   useEffect(() => {
@@ -171,28 +188,7 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 7000);
-    let isMounted = true;
-
-    void getPlannerApiStatus(PLANNER_API_BASE_URL, controller.signal).then(
-      (result) => {
-        if (isMounted) {
-          setGptApiConnection(result);
-        }
-      },
-    );
-
-    return () => {
-      isMounted = false;
-      window.clearTimeout(timeout);
-      controller.abort();
-    };
-  }, []);
-
-  useEffect(() => {
     saveSingleTrackSessionSettings({
-      targetBpm,
       preferredDetector,
       masterGain,
       clickVolume: metronomeSettings.volume,
@@ -205,15 +201,7 @@ function App() {
     metronomeSettings.clickStyle,
     metronomeSettings.volume,
     preferredDetector,
-    targetBpm,
   ]);
-
-  useEffect(
-    () => () => {
-      analysisAbortRef.current?.abort();
-    },
-    [],
-  );
 
   useEffect(() => {
     setLiveGain(songGainNodeRef.current, masterGain);
@@ -231,29 +219,21 @@ function App() {
       audioBuffer: AudioBuffer,
       nextTempoRatio: number,
       nextClickBpm: number,
-    ): boolean => {
+      songBpm: number,
+    ) => {
       const sync = estimateAutoBeatSync(
         audioBuffer,
         nextTempoRatio,
         nextClickBpm,
+        songBpm,
       );
 
-      if (!sync) {
-        setMetronomeSettings((settings) => ({
-          ...settings,
-          targetBpm: nextClickBpm,
-          offsetMs: 0,
-        }));
-        return false;
-      }
-
+      setAutoOffsetMs(sync?.offsetMs ?? null);
       setMetronomeSettings((settings) => ({
         ...settings,
         targetBpm: nextClickBpm,
-        offsetMs: sync.offsetMs,
+        offsetMs: sync?.offsetMs ?? 0,
       }));
-
-      return true;
     },
     [],
   );
@@ -280,6 +260,7 @@ function App() {
   }, []);
 
   const stopPlayback = useCallback(() => {
+    playbackRequestRef.current += 1;
     const playback = playbackRef.current;
 
     if (playback) {
@@ -302,17 +283,35 @@ function App() {
     setPlaybackMode("idle");
   }, []);
 
+  useEffect(() => () => {
+    decodeRequestRef.current += 1;
+    analysisRequestIdRef.current += 1;
+    analysisAbortRef.current?.abort();
+    stopPlayback();
+    const ctx = audioContextRef.current;
+    audioContextRef.current = null;
+    if (ctx && ctx.state !== "closed") void ctx.close().catch(() => {});
+  }, [stopPlayback]);
+
+  function goToStep(stepNumber: number) {
+    if (stepNumber !== currentStep && isStepUnlocked(stepNumber)) {
+      stopPlayback();
+      if (errorKey === "playbackFailed" || errorKey === "decodeTimeout" || errorKey === "unableDecode" || errorKey === "replacementFailed") {
+        setErrorKey(null);
+      }
+      setCurrentStep(stepNumber);
+    }
+  }
+
   const playLayeredBuffers = useCallback(
-    async (
+    (
+      audioContext: AudioContext,
       songBuffer: AudioBuffer,
       metronomeBuffer: AudioBuffer,
       mode: PlaybackMode,
       nextSongGain: number,
       nextMetronomeGain: number,
     ) => {
-      const audioContext = await getAudioContext();
-      stopPlayback();
-
       const songSource = audioContext.createBufferSource();
       const metronomeSource = audioContext.createBufferSource();
       const songGainNode = audioContext.createGain();
@@ -363,59 +362,64 @@ function App() {
       songSource.start(startTime);
       metronomeSource.start(startTime);
     },
-    [getAudioContext, stopPlayback],
+    [],
   );
 
   const handleFileSelect = useCallback(
     async (file: File) => {
-      const requestId = analysisRequestIdRef.current + 1;
-      analysisRequestIdRef.current = requestId;
-      analysisAbortRef.current?.abort();
-      const analysisController = new AbortController();
-      analysisAbortRef.current = analysisController;
-
+      const decodeRequest = ++decodeRequestRef.current;
       stopPlayback();
       setErrorKey(null);
-      setLoadedAudio(null);
-      setAnalysisStatus("loading");
-      setBpmAnalysis(null);
-      setSelectedDetector(null);
-      setMetronomeSettings((settings) => ({ ...settings, offsetMs: 0 }));
+      setDecoding(true);
+      if (!loadedAudio) setAnalysisStatus("loading");
 
       let decoded: LoadedAudio;
 
       try {
         const audioContext = await getAudioContext();
+        if (decodeRequest !== decodeRequestRef.current) return;
         decoded = await withTimeout(
           decodeAudioFile(file, audioContext),
           30000,
           DECODE_TIMEOUT_ERROR,
         );
       } catch (decodeError) {
-        if (requestId !== analysisRequestIdRef.current) {
-          return;
+        if (decodeRequest !== decodeRequestRef.current) return;
+        setDecoding(false);
+        if (loadedAudio) {
+          setErrorKey("replacementFailed");
+        } else {
+          setAnalysisStatus("failed");
+          setErrorKey(
+            decodeError instanceof Error && decodeError.message === DECODE_TIMEOUT_ERROR
+              ? "decodeTimeout" : "unableDecode",
+          );
         }
-        analysisAbortRef.current = null;
-        setLoadedAudio(null);
-        setAnalysisStatus("failed");
-        setErrorKey(
-          decodeError instanceof Error && decodeError.message === DECODE_TIMEOUT_ERROR
-            ? "decodeTimeout"
-            : "unableDecode",
-        );
         return;
       }
 
-      if (requestId !== analysisRequestIdRef.current) {
-        return;
-      }
-
+      if (decodeRequest !== decodeRequestRef.current) return;
+      // Commit only a successfully decoded replacement. A rejected file leaves
+      // the current song, its analysis, manual edits and export metadata intact.
+      const requestId = ++analysisRequestIdRef.current;
+      analysisAbortRef.current?.abort();
+      const analysisController = new AbortController();
+      analysisAbortRef.current = analysisController;
+      setDecoding(false);
+      setErrorKey(null);
+      setManualBpm(null);
+      setBpmAnalysis(null);
+      setPatternOverride(null);
+      setSelectedDetector(null);
+      setAutoOffsetMs(null);
+      setMetronomeSettings((settings) => ({ ...settings, offsetMs: 0 }));
       setLoadedAudio(decoded);
       setAnalysisStatus("analyzing");
       setCurrentStep(2);
       await new Promise((resolve) => window.requestAnimationFrame(resolve));
 
       try {
+        if (analysisController.signal.aborted) return;
         const analysis = await withTimeout(
           analyzeSingleTrackBpm(decoded.audioBuffer, analysisController.signal),
           ANALYSIS_TIMEOUT_MS,
@@ -458,14 +462,14 @@ function App() {
         setBpmAnalysis(analysis);
         setSelectedDetector(nextDetector);
         setClickRelation(nextRelation);
-        setPreferredDetector(nextDetector);
         setAnalysisStatus(defaultMatchedClickBpm ? "complete" : "failed");
 
-        if (defaultMatchedClickBpm !== null) {
+        if (defaultMatchedClickBpm !== null && nextBaseBpm !== null) {
           applyAutoBeatSync(
             decoded.audioBuffer,
             defaultTempoRatio,
             defaultMatchedClickBpm,
+            nextBaseBpm,
           );
         }
 
@@ -497,15 +501,14 @@ function App() {
       applyAutoBeatSync,
       getAudioContext,
       preferredDetector,
+      loadedAudio,
       stopPlayback,
     ],
   );
 
   const applyClickTempo = useCallback(
-    (nextSourceClickBpm: number, nextTargetBpm = targetBpm) => {
-      if (playbackMode === "mix") {
-        stopPlayback();
-      }
+    (nextSourceClickBpm: number, songBpm: number, nextTargetBpm = targetBpm) => {
+      stopPlayback();
 
       const nextTempoRatio = getTempoRatio(nextSourceClickBpm, nextTargetBpm);
       const nextClickBpm = Math.round(
@@ -517,6 +520,7 @@ function App() {
           loadedAudio.audioBuffer,
           nextTempoRatio,
           nextClickBpm,
+          songBpm,
         );
         return;
       }
@@ -530,7 +534,6 @@ function App() {
     [
       applyAutoBeatSync,
       loadedAudio,
-      playbackMode,
       stopPlayback,
       targetBpm,
     ],
@@ -550,63 +553,79 @@ function App() {
       const nextClickBpm = recommendation?.clickBpm ?? detector.bpm;
 
       setSelectedDetector(source);
+      setPatternOverride(null);
       setClickRelation(relation);
-      setPreferredDetector(source);
-      applyClickTempo(nextClickBpm);
+      if (source !== "manual") setPreferredDetector(source);
+      applyClickTempo(nextClickBpm, detector.bpm);
     },
     [applyClickTempo, bpmDecision.detectors, targetBpm],
   );
 
+  function handleManualBpm(value: number) {
+    if (!Number.isFinite(value) || value < 40 || value > 240) return;
+    const options = getClickTempoOptions(value, targetBpm);
+    const pattern = options.find((option) => option.relation === patternOverride)
+      ?? options.find((option) => option.recommended);
+    if (!pattern) return;
+    analysisRequestIdRef.current += 1;
+    analysisAbortRef.current?.abort();
+    analysisAbortRef.current = null;
+    setAnalysisStatus("complete");
+    setErrorKey(null);
+    if (pattern.relation !== patternOverride) setPatternOverride(null);
+    setManualBpm(value);
+    setSelectedDetector("manual");
+    setClickRelation(pattern.relation);
+    applyClickTempo(pattern.bpm, value);
+  }
+
   const handleClickRelationChange = useCallback(
-    (relation: ClickTempoRelation) => {
-      const nextClickBpm = getClickTempoBpm(baseDetectedBpm, relation);
-      if (nextClickBpm === null) {
+    (override: ClickTempoRelation | null) => {
+      const pattern = clickTempoOptions.find((option) =>
+        override === null ? option.recommended : option.relation === override,
+      );
+      if (!pattern || !baseDetectedBpm) {
         return;
       }
 
-      setClickRelation(relation);
-      applyClickTempo(nextClickBpm);
+      setPatternOverride(override);
+      setClickRelation(pattern.relation);
+      applyClickTempo(pattern.bpm, baseDetectedBpm);
     },
-    [applyClickTempo, baseDetectedBpm],
+    [applyClickTempo, baseDetectedBpm, clickTempoOptions],
   );
 
   const handleTargetBpmChange = useCallback(
     (value: number) => {
-      const clamped = Math.max(40, Math.min(240, value));
+      if (!Number.isFinite(value) || value < 40 || value > 240) return;
+      const clamped = Math.round(value * 10) / 10;
+      if (clamped === targetBpmRef.current) return;
       targetBpmRef.current = clamped;
       setTargetBpm(clamped);
 
       const recommendation = getRecommendedClickSetup(
-        bpmDecision.detectors,
+        selectedDetectorOption ? [selectedDetectorOption] : bpmDecision.detectors,
         clamped,
       );
       if (!recommendation) {
         return;
       }
 
+      const pinned = getClickTempoOptions(recommendation.baseBpm, clamped)
+        .find((option) => option.relation === patternOverride);
+      if (!pinned) setPatternOverride(null);
       setSelectedDetector(recommendation.source);
-      setClickRelation(recommendation.relation);
-      setPreferredDetector(recommendation.source);
-      applyClickTempo(recommendation.clickBpm, clamped);
+      setClickRelation(pinned?.relation ?? recommendation.relation);
+      applyClickTempo(pinned?.bpm ?? recommendation.clickBpm, recommendation.baseBpm, clamped);
     },
-    [applyClickTempo, bpmDecision.detectors],
+    [applyClickTempo, bpmDecision.detectors, selectedDetectorOption, patternOverride],
   );
 
-  const createCurrentMetronome = useCallback(
-    async (durationSec: number, sampleRate?: number, volumeOverride?: number) => {
-      const audioContext = await getAudioContext();
-      return createMetronomeBuffer(
-        audioContext,
-        durationSec,
-        sampleRate ?? audioContext.sampleRate,
-        {
-          ...metronomeSettings,
-          volume: volumeOverride ?? metronomeSettings.volume,
-        },
-      );
-    },
-    [getAudioContext, metronomeSettings],
-  );
+  useEffect(() => {
+    if (!loadedAudio && targetBpmRef.current !== playerBpm) {
+      handleTargetBpmChange(playerBpm);
+    }
+  }, [loadedAudio, playerBpm, handleTargetBpmChange]);
 
   const handleMetronomeSettingsChange = useCallback(
     (nextSettings: MetronomeSettings) => {
@@ -615,87 +634,77 @@ function App() {
     [],
   );
 
-  const playMixPreview = useCallback(async (
-    previewSongGain: number,
-    previewClickGain: number,
-  ) => {
-    if (!loadedAudio) {
-      return;
-    }
+  const previewGainRef = useRef({ masterGain, volume: metronomeSettings.volume });
+  useEffect(() => {
+    previewGainRef.current = { masterGain, volume: metronomeSettings.volume };
+  }, [masterGain, metronomeSettings.volume]);
 
+  async function playMixPreview(audition: boolean) {
+    if (!loadedAudio) return;
     if (playbackMode === "mix") {
       stopPlayback();
       return;
     }
 
-    const audioContext = await getAudioContext();
-    const sourceSlice = copyAudioBufferSlice(
-      audioContext,
-      loadedAudio.audioBuffer,
-      PREVIEW_SECONDS * tempoRatio,
-    );
-    const tempoAdjustedSlice = resampleTempo(
-      audioContext,
-      sourceSlice,
-      tempoRatio,
-    );
-    const metronome = await createCurrentMetronome(
-      tempoAdjustedSlice.duration,
-      tempoAdjustedSlice.sampleRate,
-      1,
-    );
+    const requestId = ++playbackRequestRef.current;
+    setPlaybackMode("mix");
+    setErrorKey(null);
+    try {
+      const audioContext = await getAudioContext();
+      if (requestId !== playbackRequestRef.current) return;
+      if (audioContext.state !== "running") throw new Error("Audio unavailable");
 
-    await playLayeredBuffers(
-      tempoAdjustedSlice,
-      metronome,
-      "mix",
-      previewSongGain,
-      previewClickGain,
-    );
-  }, [
-    createCurrentMetronome,
-    getAudioContext,
-    loadedAudio,
-    playLayeredBuffers,
-    playbackMode,
-    stopPlayback,
-    tempoRatio,
-  ]);
-
-  const handlePlayMixPreview = useCallback(
-    () => playMixPreview(masterGain, metronomeSettings.volume * masterGain),
-    [masterGain, metronomeSettings.volume, playMixPreview],
-  );
-
-  const handleAuditionBpmCandidate = useCallback(
-    () => playMixPreview(BPM_AUDITION_SONG_GAIN, BPM_AUDITION_CLICK_GAIN),
-    [playMixPreview],
-  );
-
-  const handleExport = useCallback(async (metadata: WavMetadata) => {
-    if (!loadedAudio) {
-      return;
+      const song = resampleTempo(
+        audioContext,
+        loadedAudio.audioBuffer,
+        tempoRatio,
+        PREVIEW_SECONDS * loadedAudio.sampleRate,
+      );
+      const click = createMetronomeBuffer(audioContext, song.duration, song.sampleRate, {
+        ...metronomeSettings,
+        volume: 1,
+      });
+      const gain = previewGainRef.current;
+      playLayeredBuffers(
+        audioContext,
+        song,
+        click,
+        "mix",
+        audition ? BPM_AUDITION_SONG_GAIN : gain.masterGain,
+        audition ? BPM_AUDITION_CLICK_GAIN : gain.volume * gain.masterGain,
+      );
+    } catch {
+      if (requestId !== playbackRequestRef.current) return;
+      stopPlayback();
+      setErrorKey("playbackFailed");
     }
+  }
 
+  const handleExport = useCallback(async (metadata: WavMetadata, signal: AbortSignal) => {
+    if (!loadedAudio || signal.aborted) return;
     const audioContext = await getAudioContext();
+    if (signal.aborted) return;
     const tempoAdjustedSong = resampleTempo(
       audioContext,
       loadedAudio.audioBuffer,
       tempoRatio,
     );
-    const metronome = await createCurrentMetronome(
+    const metronome = createMetronomeBuffer(
+      audioContext,
       tempoAdjustedSong.duration,
       tempoAdjustedSong.sampleRate,
+      { ...metronomeSettings, volume: 1 },
     );
     const mixed = mixAudio(
       audioContext,
       tempoAdjustedSong,
       metronome,
       masterGain,
+      metronomeSettings.volume,
     );
-    const blob = audioBufferToWavBlob(mixed, {
+    const blob = await encodeWav(mixed, {
       ...metadata,
-      runTempo: {
+      runTempo: metronomeSettings.volume > 0 ? {
         version: 1,
         cadenceBpm: metronomeSettings.targetBpm,
         clickEmbedded: true,
@@ -703,8 +712,9 @@ function App() {
         accentEvery: metronomeSettings.accentEvery,
         clickVolume: metronomeSettings.volume,
         rawEnergyFeatures: extractRawEnergyFeatures(loadedAudio.audioBuffer),
-      },
-    });
+      } : undefined,
+    }, signal);
+    if (signal.aborted) return;
     downloadBlob(
       blob,
       createWavFileName(
@@ -713,10 +723,9 @@ function App() {
       ),
     );
   }, [
-    createCurrentMetronome,
     getAudioContext,
     loadedAudio,
-    metronomeSettings.targetBpm,
+    metronomeSettings,
     masterGain,
     tempoRatio,
   ]);
@@ -730,25 +739,36 @@ function App() {
 
   return (
     <main className="app-shell">
-      <header className="top-bar">
-        <div className="brand-lockup" aria-label="RunTempo home">
-          <img
-            className="brand-mark"
-            src="/runtempo-mark.svg?v=2"
-            width="34"
-            height="34"
-            alt=""
-            aria-hidden="true"
-          />
-          <span className="brand-copy">
-            <span className="brand-name">RunTempo</span>
-            <span className="brand-slogan">
-              <strong>Run in rhythm.</strong>
-              <strong>Move with purpose.</strong>
-            </span>
-          </span>
+      <SiteHeader
+        current="studio"
+        onNavigate={(page) => {
+          if (page !== "player") return;
+          stopPlayback();
+          onReturn();
+        }}
+      >
+        {isActivePlayback ? (
+          <button
+            type="button"
+            className="transport-stop"
+            onClick={() => {
+              stopPlayback();
+            }}
+          >
+            <Square size={11} aria-hidden="true" />
+            Stop
+          </button>
+        ) : null}
+      </SiteHeader>
+
+      <section className="product-intro site-width" aria-labelledby="product-title">
+        <div>
+          <h1 id="product-title" ref={studioTitle} tabIndex={-1}>
+            Music studio<span aria-hidden="true">.</span>
+          </h1>
+          <p className="app-tagline">Match a song to your steps, or turn your library into a full workout mix.</p>
         </div>
-        <div className="mode-switcher" aria-label={copy.modes.ariaLabel}>
+        <div className="mode-switcher" role="group" aria-label={copy.modes.ariaLabel}>
           <button
             type="button"
             className={appMode === "single" ? "active" : ""}
@@ -765,57 +785,17 @@ function App() {
             aria-pressed={appMode === "multi"}
             onClick={() => {
               stopPlayback();
+              setMultiVisited(true);
               setAppMode("multi");
             }}
           >
             {copy.modes.multi}
           </button>
         </div>
-        <div className="header-utilities">
-          {isActivePlayback ? (
-            <button
-              type="button"
-              className="transport-stop"
-              onClick={() => {
-                stopPlayback();
-              }}
-            >
-              <Square size={11} aria-hidden="true" />
-              Stop
-            </button>
-          ) : null}
-          <span
-            className={`gpt-api-status ${gptApiConnection.status}`}
-            role="status"
-            aria-live="polite"
-            aria-label={copy.status.gptApi[gptApiConnection.status]}
-            title={gptApiConnection.model ?? undefined}
-          >
-            <span className="gpt-api-status-icon" aria-hidden="true">
-              <Sparkles size={12} strokeWidth={2.2} />
-            </span>
-            <span className="gpt-api-status-label" aria-hidden="true">
-              {copy.status.gptApi[gptApiConnection.status]}
-            </span>
-            <span className="gpt-api-status-label-short" aria-hidden="true">
-              {copy.status.gptApiShort[gptApiConnection.status]}
-            </span>
-          </span>
-        </div>
-      </header>
-
-      <section className="product-intro" aria-labelledby="product-title">
-        <div>
-          <p className="eyebrow">{copy.header.eyebrow}</p>
-          <h1 id="product-title">
-            Run in rhythm. <span>Move with purpose.</span>
-          </h1>
-        </div>
-        <p className="app-tagline">{copy.header.tagline}</p>
       </section>
 
       <section className="workspace" aria-label="RunTempo cadence studio">
-        {appMode === "single" ? (
+        <div hidden={appMode !== "single"}>
           <div className="studio-layout">
             <aside className="workflow-sidebar">
               <div className="workflow-heading">
@@ -842,15 +822,25 @@ function App() {
             <div className="stage">
               <div className="stage-intro">
                 <span>Step {currentStep}</span>
-                <h2 className="stage-title">{stepHint.title}</h2>
-                <p className="stage-hint">{stepHint.hint}</p>
+                <h2 className="stage-title" tabIndex={-1} ref={stepTitleRef}>{stepHint.title}</h2>
+                <p className="stage-hint">
+                  {typeof stepHint.hint === "function" ? stepHint.hint(targetBpm) : stepHint.hint}
+                </p>
+                {targetBpm !== playerBpm && loadedAudio && (
+                  <button type="button" className="secondary-action" onClick={() => {
+                    goToStep(2);
+                    handleTargetBpmChange(playerBpm);
+                  }}>
+                    Use player tempo · {playerBpm} BPM
+                  </button>
+                )}
               </div>
 
             <div className="stage-panel">
               {currentStep === 1 ? (
                 <UploadPanel
                   loadedAudio={loadedAudio}
-                  isLoading={analysisStatus === "loading"}
+                  isLoading={decoding}
                   error={error}
                   copy={copy.upload}
                   locale={copy.locale}
@@ -858,6 +848,12 @@ function App() {
                 />
               ) : null}
 
+              <div role="alert">
+                {currentStep > 1 && error ? <p className="error-text">{error}</p> : null}
+                {currentStep === 4 && masterGain === 0 ? (
+                  <p className="error-text">{copy.errors.silentMix}</p>
+                ) : null}
+              </div>
               {currentStep === 2 ? (
                 <BpmPanel
                   status={analysisStatus}
@@ -866,6 +862,7 @@ function App() {
                   baseDetectedBpm={baseDetectedBpm}
                   clickOptions={clickTempoOptions}
                   selectedRelation={clickRelation}
+                  patternOverride={patternOverride}
                   clickBpm={matchedClickBpm}
                   targetBpm={targetBpm}
                   tempoRatio={tempoRatio}
@@ -874,7 +871,8 @@ function App() {
                   onRelationChange={handleClickRelationChange}
                   onTargetBpmChange={handleTargetBpmChange}
                   isAuditioning={playbackMode === "mix"}
-                  onAudition={handleAuditionBpmCandidate}
+                  onAudition={() => void playMixPreview(true)}
+                  onManualBpm={handleManualBpm}
                 />
               ) : null}
 
@@ -886,18 +884,20 @@ function App() {
                   metronomeVolume={metronomeSettings.volume}
                   copy={copy.preview}
                   metronomeCopy={copy.metronome}
+                  autoOffsetMs={autoOffsetMs}
                   metronomeSettings={metronomeSettings}
                   onMasterGainChange={setMasterGain}
                   onClickVolumeChange={handleClickVolumeChange}
                   onMetronomeSettingsChange={handleMetronomeSettingsChange}
-                  onPlayMixPreview={handlePlayMixPreview}
+                  onPlayMixPreview={() => void playMixPreview(false)}
                   onStop={stopPlayback}
                 />
               ) : null}
 
-              {currentStep === 4 ? (
+              {canExport ? (
                 <ExportPanel
-                  disabled={!canExport}
+                  active={active && appMode === "single" && currentStep === 4}
+                  disabled={masterGain === 0}
                   defaultTitle={getBaseFileName(loadedAudio?.fileName ?? "")}
                   targetBpm={metronomeSettings.targetBpm}
                   copy={copy.exportPanel}
@@ -911,7 +911,7 @@ function App() {
                 <button
                   type="button"
                   className="secondary-action"
-                  onClick={() => setCurrentStep((step) => Math.max(1, step - 1))}
+                  onClick={() => goToStep(currentStep - 1)}
                 >
                   <ChevronLeft size={18} aria-hidden="true" />
                   {copy.nav.back}
@@ -925,9 +925,7 @@ function App() {
                   type="button"
                   className="primary-action"
                   disabled={!canGoNext}
-                  onClick={() =>
-                    setCurrentStep((step) => Math.min(flowSteps.length, step + 1))
-                  }
+                  onClick={() => goToStep(currentStep + 1)}
                 >
                   {copy.nav.next}
                   <ChevronRight size={18} aria-hidden="true" />
@@ -936,12 +934,17 @@ function App() {
             </nav>
             </div>
           </div>
-        ) : (
-          <MultiTrackPlanner
-            copy={copy.multiTrack}
-            navCopy={copy.nav}
-            statusCopy={copy.flow.statuses}
-          />
+        </div>
+        {multiVisited && (
+          <div hidden={appMode !== "multi"}>
+            <MultiTrackPlanner
+              active={active && appMode === "multi"}
+              playerPlan={playerPlan}
+              copy={copy.multiTrack}
+              navCopy={copy.nav}
+              statusCopy={copy.flow.statuses}
+            />
+          </div>
         )}
       </section>
     </main>

@@ -4,7 +4,7 @@ import type {
   RunningPlan,
   TrackFeature,
 } from "../domain/mixTypes";
-import { FREE_STRETCH_WARNING_PERCENT } from "./scoreCandidates";
+import { FREE_STRETCH_WARNING_PERCENT, trackHasEmbeddedClick } from "./scoreCandidates";
 
 export function analyzeLibraryCoverage(args: {
   runningPlan: RunningPlan;
@@ -82,6 +82,13 @@ export function analyzeLibraryCoverage(args: {
   const totalCadenceCount = items.length;
 
   return {
+    missingRawBpmCount: args.tracks.filter((track) =>
+      track.sourceKind === "raw" && track.durationSec >= 1 && !track.bpmCandidates.length,
+    ).length,
+    tooShortCount: args.tracks.filter((track) => track.durationSec < 1).length,
+    hasClickLockedTracks: args.tracks.some((track) =>
+      track.durationSec >= 1 && track.bpmCandidates.length > 0 && trackHasEmbeddedClick(track),
+    ),
     items,
     coveredCadenceCount,
     totalCadenceCount,

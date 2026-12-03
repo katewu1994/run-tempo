@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { RequestHandler } from "express";
 
-const AUTH_REALM = "RunTempo judges";
+const AUTH_REALM = "RunTempo";
 
 export function createBasicAuthMiddleware(): RequestHandler {
   const username = process.env.BASIC_AUTH_USERNAME?.trim();

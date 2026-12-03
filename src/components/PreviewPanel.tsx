@@ -22,6 +22,7 @@ type PreviewPanelProps = {
   metronomeVolume: number;
   copy: AppCopy["preview"];
   metronomeCopy: AppCopy["metronome"];
+  autoOffsetMs: number | null;
   metronomeSettings: MetronomeSettings;
   onMasterGainChange: (value: number) => void;
   onClickVolumeChange: (value: number) => void;
@@ -37,6 +38,7 @@ export function PreviewPanel({
   metronomeVolume,
   copy,
   metronomeCopy,
+  autoOffsetMs,
   metronomeSettings,
   onMasterGainChange,
   onClickVolumeChange,
@@ -45,6 +47,8 @@ export function PreviewPanel({
   onStop,
 }: PreviewPanelProps) {
   const isMixPlaying = playbackMode === "mix";
+
+  const halfBeatMs = Math.ceil(30_000 / metronomeSettings.targetBpm);
 
   return (
     <section className="panel" aria-labelledby="preview-title">
@@ -123,6 +127,37 @@ export function PreviewPanel({
                 </button>
               ))}
             </div>
+          </div>
+          <div className="field-group" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="click-offset">
+              {copy.timingLabel} · {metronomeSettings.offsetMs} ms
+            </label>
+            <input
+              id="click-offset"
+              type="range"
+              min={-halfBeatMs}
+              max={halfBeatMs}
+              step={1}
+              value={metronomeSettings.offsetMs}
+              disabled={disabled || isMixPlaying}
+              aria-valuetext={`${metronomeSettings.offsetMs} milliseconds`}
+              onChange={(event) =>
+                onMetronomeSettingsChange({
+                  ...metronomeSettings, offsetMs: Number(event.currentTarget.value),
+                })
+              }
+            />
+            <p className="field-hint">{copy.timingHint}</p>
+            <button
+              type="button"
+              className="secondary-action"
+              disabled={disabled || isMixPlaying || metronomeSettings.offsetMs === (autoOffsetMs ?? 0)}
+              onClick={() => onMetronomeSettingsChange({
+                ...metronomeSettings, offsetMs: autoOffsetMs ?? 0,
+              })}
+            >
+              {copy.resetTiming}
+            </button>
           </div>
         </div>
       </details>
@@ -203,7 +238,7 @@ export function PreviewPanel({
         </label>
       </section>
 
-      <p className="field-hint">{copy.beatHint}</p>
+      <p className="field-hint">{autoOffsetMs === null ? copy.noAlignment : copy.beatHint}</p>
 
       <div className="preview-launch">
         <div className="preview-launch-copy">

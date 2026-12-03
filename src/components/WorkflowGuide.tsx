@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Check } from "lucide-react";
 
 export type FlowStepState = "complete" | "current" | "ready" | "locked";
@@ -22,6 +23,16 @@ export function WorkflowGuide({
   ariaLabel,
   onSelect,
 }: WorkflowGuideProps) {
+  const activeRef = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    const item = activeRef.current;
+    const rail = item?.parentElement;
+    if (!item || !rail || rail.scrollWidth <= rail.clientWidth) return;
+    // Center just the horizontal rail without moving focus away from the stage.
+    const left = item.getBoundingClientRect().left - rail.getBoundingClientRect().left;
+    rail.scrollLeft += left - (rail.clientWidth - item.offsetWidth) / 2;
+  }, [currentStep]);
+
   return (
     <nav className="stepper" aria-label={ariaLabel}>
       <ol className="stepper-marks" aria-label={ariaLabel}>
@@ -32,6 +43,7 @@ export function WorkflowGuide({
           return (
             <li
               key={step.number}
+              ref={isActive ? activeRef : undefined}
               className={`stepper-item ${step.state}${isActive ? " active" : ""}`}
             >
               <button

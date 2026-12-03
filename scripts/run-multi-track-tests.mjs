@@ -8,6 +8,8 @@ const outputDirectory = mkdtempSync(join(tmpdir(), "run-tempo-multi-tests-"));
 const testFiles = [
   "tests/multiTrackLibrary.test.ts",
   "tests/multiTrackAnalysisQueue.test.ts",
+  "tests/plannerClient.test.ts",
+  "tests/runSession.test.ts",
 ];
 
 try {

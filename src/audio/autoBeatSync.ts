@@ -1,10 +1,10 @@
 const ANALYSIS_SAMPLE_RATE = 11025;
 const MAX_SYNC_SECONDS = 60;
-const FRAME_SIZE = 1024;
-const HOP_SIZE = 512;
+const FRAME_SIZE = 256;
+const HOP_SIZE = 64;
 const MIN_TARGET_BPM = 40;
 const MAX_TARGET_BPM = 720;
-const PHASE_BIN_SECONDS = 0.01;
+const PHASE_BIN_SECONDS = 0.003;
 const PHASE_SIGMA_SECONDS = 0.028;
 
 export type AutoBeatSyncResult = {
@@ -25,10 +25,16 @@ export function estimateAutoBeatSync(
   audioBuffer: AudioBuffer,
   tempoRatio: number,
   targetBpm: number,
+  sourceBpm?: number,
 ): AutoBeatSyncResult | null {
   const safeTargetBpm = clamp(targetBpm, MIN_TARGET_BPM, MAX_TARGET_BPM);
   const safeTempoRatio = Number.isFinite(tempoRatio) && tempoRatio > 0 ? tempoRatio : 1;
-  const beatIntervalSec = 60 / safeTargetBpm;
+  const clickIntervalSec = 60 / safeTargetBpm;
+  // Cross-rhythms share an anchor but don't put a click on every song beat.
+  // Fit the song pulse first, then project its earliest beat onto the click grid.
+  const beatIntervalSec = sourceBpm && Number.isFinite(sourceBpm) && sourceBpm > 0
+    ? 60 / sourceBpm / safeTempoRatio
+    : clickIntervalSec;
   const samples = downmixAndDownsample(audioBuffer);
   const envelope = buildEnergyEnvelope(samples);
   const onset = buildOnsetEnvelope(envelope);
@@ -44,15 +50,16 @@ export function estimateAutoBeatSync(
   }
 
   const firstMatch = findFirstMatchingPeak(peaks, phase.phaseSec, beatIntervalSec);
-  const signedPhaseSec =
-    phase.phaseSec > beatIntervalSec / 2
-      ? phase.phaseSec - beatIntervalSec
-      : phase.phaseSec;
+  if (!firstMatch) return null;
+  const anchorSec = phase.phaseSec + Math.round(
+    (firstMatch.adjustedSec - phase.phaseSec) / beatIntervalSec,
+  ) * beatIntervalSec;
+  const clickPhase = positiveModulo(anchorSec, clickIntervalSec);
+  const signedPhaseSec = clickPhase > clickIntervalSec / 2 ? clickPhase - clickIntervalSec : clickPhase;
 
   return {
     offsetMs: Math.round(signedPhaseSec * 1000),
-    firstBeatSourceSec:
-      firstMatch?.sourceSec ?? positiveModulo(signedPhaseSec, beatIntervalSec) * safeTempoRatio,
+    firstBeatSourceSec: firstMatch.sourceSec,
     confidence: phase.confidence,
     peakCount: peaks.length,
   };
@@ -77,7 +84,8 @@ function downmixAndDownsample(audioBuffer: AudioBuffer): Float32Array {
     let sample = 0;
 
     for (const channel of channels) {
-      sample += channel[sourceIndex] ?? 0;
+      // Phase cancellation between stereo channels must not erase the pulse.
+      sample += Math.abs(channel[sourceIndex] ?? 0);
     }
 
     result[i] = sample / channels.length;
@@ -112,11 +120,12 @@ function buildEnergyEnvelope(samples: Float32Array): Float32Array {
 function buildOnsetEnvelope(envelope: Float32Array): Float32Array {
   const onset = new Float32Array(envelope.length);
 
+  onset[0] = envelope[0] ?? 0;
   for (let i = 1; i < envelope.length; i += 1) {
     onset[i] = Math.max(0, envelope[i] - envelope[i - 1]);
   }
 
-  const smoothed = smooth(onset, 2);
+  const smoothed = smooth(onset);
   const max = Math.max(...smoothed);
 
   if (max <= 0) {
@@ -130,25 +139,10 @@ function buildOnsetEnvelope(envelope: Float32Array): Float32Array {
   return smoothed;
 }
 
-function smooth(values: Float32Array, radius: number): Float32Array {
-  const smoothed = new Float32Array(values.length);
-
-  for (let i = 0; i < values.length; i += 1) {
-    let sum = 0;
-    let count = 0;
-
-    for (let offset = -radius; offset <= radius; offset += 1) {
-      const index = i + offset;
-      if (index >= 0 && index < values.length) {
-        sum += values[index];
-        count += 1;
-      }
-    }
-
-    smoothed[i] = sum / count;
-  }
-
-  return smoothed;
+function smooth(values: Float32Array): Float32Array {
+  return values.map((value, i) =>
+    (2 * value + (values[i - 1] ?? value) + (values[i + 1] ?? value)) / 4,
+  );
 }
 
 function findOnsetPeaks(
@@ -164,20 +158,17 @@ function findOnsetPeaks(
   const threshold = Math.max(0.08, values[Math.floor(values.length * 0.76)] ?? 0.08);
   const peaks: OnsetPeak[] = [];
 
-  for (let i = 1; i < onset.length - 1; i += 1) {
+  for (let i = 0; i < onset.length - 1; i += 1) {
     const weight = onset[i];
-    const isLocalPeak = weight >= onset[i - 1] && weight > onset[i + 1];
+    const isLocalPeak = weight >= (onset[i - 1] ?? 0) && weight > onset[i + 1];
 
     if (!isLocalPeak || weight < threshold) {
       continue;
     }
 
-    const sourceSec = (i * HOP_SIZE) / ANALYSIS_SAMPLE_RATE;
+    // Positive energy flux comes from new samples at the end of this window.
+    const sourceSec = i === 0 ? 0 : (i * HOP_SIZE + FRAME_SIZE - HOP_SIZE / 2) / ANALYSIS_SAMPLE_RATE;
     const adjustedSec = sourceSec / tempoRatio;
-
-    if (adjustedSec < 0.05) {
-      continue;
-    }
 
     peaks.push({
       sourceSec,

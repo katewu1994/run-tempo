@@ -9,10 +9,10 @@ import {
   Trash2,
 } from "lucide-react";
 import { estimateAutoBeatSync } from "../audio/autoBeatSync";
-import { getBpmCandidates, normalizeBpm } from "../audio/bpmCandidates";
+import { normalizeBpm } from "../audio/bpmCandidates";
 import { decodeAudioFile } from "../audio/decodeAudio";
 import { normalizeTrackEnergy } from "../audio/energyNormalization";
-import { audioBufferToWavBlob } from "../audio/exportWav";
+import { encodeWav } from "../audio/exportWav";
 import { generateCoverArtwork } from "../audio/generateCoverArt";
 import {
   createMultiTrackAnalysisInput,
@@ -28,14 +28,15 @@ import {
   getSupportedAudioFiles,
   getTrackRelativePath,
   readRunTempoWavMetadata,
+  parseStandardizedTrackCadence,
 } from "../audio/standardizedTrackLibrary";
 import {
   buildRunningPlanFromSettings,
-  DEFAULT_RUNNING_PLAN_SETTINGS,
+  getRequestedDurationMinutes,
+  MAX_MULTI_TRACK_DURATION_MIN,
   type RunningPlanSettings,
 } from "../domain/runningPlanBuilder";
 import type {
-  BpmCandidate,
   CandidateScore,
   ExecutableMixPlan,
   OpenAISelectionPlan,
@@ -48,19 +49,19 @@ import type {
   MixPlanVariant,
 } from "../domain/mixTypes";
 import type { AppCopy } from "../i18n";
-import { buildExecutableMixPlan } from "../planning/buildExecutableMixPlan";
+import { buildExecutableMixPlan, DEFAULT_MIX_CROSSFADE_SEC } from "../planning/buildExecutableMixPlan";
 import { downloadBlob } from "../utils/downloadBlob";
 import {
   HttpMixPlannerClient,
-  MockMixPlannerClient,
   PLANNER_API_BASE_URL,
 } from "../planning/plannerClient";
+import { createPlanningBpmCandidates, getTrackTempo, setManualTrackBpm } from "../planning/trackTempo";
 import { getTopCandidatesBySegment } from "../planning/scoreCandidates";
 import { analyzeLibraryCoverage } from "../planning/analyzeLibraryCoverage";
 import { createMixPlanVariants } from "../planning/createMixPlanVariants";
 import {
   moveSelection,
-  summarizeSelectionPlan,
+  summarizePlayback,
 } from "../planning/editSelectionPlan";
 import {
   ExecutableMixPlanView,
@@ -76,7 +77,6 @@ import { WorkflowGuide, type FlowStep } from "./WorkflowGuide";
 
 const DECODE_TIMEOUT_ERROR = "decode-timeout";
 const MAX_CANDIDATES_PER_SEGMENT = 10;
-const DEFAULT_CROSSFADE_SEC = 6;
 const MIN_MULTI_TRACK_CLICK_VOLUME = 0.1;
 const FIXED_MULTI_TRACK_CLICK_STYLE = "sharp_beep";
 const FIXED_MULTI_TRACK_ACCENT_EVERY = 4;
@@ -123,16 +123,20 @@ type PlannerError =
   | { kind: "noAudioFiles" }
   | { kind: "planning"; message: string | null };
 
-type PlannerResultSource = "gpt" | "local" | null;
+type PlannerResultSource = "gpt" | "local" | "fallback" | null;
 type RenderIntent = "export";
 
 type MultiTrackPlannerProps = {
+  active: boolean;
+  playerPlan: RunningPlanSettings;
   copy: MultiTrackCopy;
   navCopy: AppCopy["nav"];
   statusCopy: AppCopy["flow"]["statuses"];
 };
 
 export function MultiTrackPlanner({
+  active,
+  playerPlan,
   copy,
   navCopy,
   statusCopy,
@@ -141,17 +145,18 @@ export function MultiTrackPlanner({
   const importRequestIdRef = useRef(0);
   const analysisAbortControllerRef = useRef<AbortController | null>(null);
   const analysisQueueRef = useRef<MultiTrackAnalysisQueue | null>(null);
+  const planController = useRef<AbortController | null>(null);
+  const exportController = useRef<AbortController | null>(null);
+  const stepTitleRef = useRef<HTMLHeadingElement | null>(null);
+  const previousStep = useRef(1);
+  const [aiRequested, setUseAI] = useState(false);
   const [currentStep, setCurrentStep] = useState(1);
   const [tracks, setTracks] = useState<TrackFeature[]>([]);
   const [trackFileMap, setTrackFileMap] = useState<TrackFileMap>({});
   const [selectedTrackAudioMap, setSelectedTrackAudioMap] =
     useState<TrackAudioMap>({});
-  const [planSettings, setPlanSettings] = useState<RunningPlanSettings>(
-    DEFAULT_RUNNING_PLAN_SETTINGS,
-  );
-  const [candidateGroups, setCandidateGroups] = useState<CandidateGroup[] | null>(
-    null,
-  );
+  const [studioPlan, setPlanSettings] = useState<RunningPlanSettings | null>(null);
+  const planSettings = studioPlan ?? playerPlan;
   const [selectionPlan, setSelectionPlan] = useState<OpenAISelectionPlan | null>(
     null,
   );
@@ -182,6 +187,8 @@ export function MultiTrackPlanner({
 
   useEffect(() => {
     return () => {
+      planController.current?.abort();
+      exportController.current?.abort();
       importRequestIdRef.current += 1;
       analysisAbortControllerRef.current?.abort();
       analysisQueueRef.current?.dispose();
@@ -194,10 +201,22 @@ export function MultiTrackPlanner({
     };
   }, []);
 
+  useEffect(() => {
+    if (previousStep.current !== currentStep) {
+      if (active) stepTitleRef.current?.focus();
+      previousStep.current = currentStep;
+    }
+  }, [active, currentStep]);
+
+  useEffect(() => {
+    if (!active) exportController.current?.abort();
+  }, [active]);
+
   const selectedPlan = useMemo<RunningPlan>(
     () => buildRunningPlanFromSettings(planSettings),
     [planSettings],
   );
+  const incomingPlan = useMemo(() => buildRunningPlanFromSettings(playerPlan), [playerPlan]);
   const analysisMessageText = useMemo(
     () => formatAnalysisMessage(analysisMessage, copy.upload),
     [analysisMessage, copy.upload],
@@ -217,7 +236,11 @@ export function MultiTrackPlanner({
     () => formatPlannerError(error, copy),
     [copy, error],
   );
-  const canScore = tracks.length > 0 && !isAnalyzing;
+  const requestedMinutes = getRequestedDurationMinutes(planSettings);
+  const durationError = requestedMinutes > MAX_MULTI_TRACK_DURATION_MIN
+    ? copy.runningPlan.durationExceeded(requestedMinutes, MAX_MULTI_TRACK_DURATION_MIN)
+    : null;
+  const canScore = tracks.length > 0 && !isAnalyzing && !durationError;
   const hasTracks = tracks.length > 0;
   const isClickReviewComplete = useMemo(
     () =>
@@ -236,6 +259,8 @@ export function MultiTrackPlanner({
         : [],
     [hasTracks, selectedPlan, tracks],
   );
+  const hasRankingChoice = scoredCandidateGroups.some((group) => group.topCandidates.length > 1);
+  const useAI = aiRequested && hasRankingChoice;
   const missingCandidateCount =
     scoredCandidateGroups.filter((group) => group.topCandidates.length === 0)
       .length;
@@ -250,37 +275,32 @@ export function MultiTrackPlanner({
         : null,
     [hasTracks, scoredCandidateGroups, selectedPlan, tracks],
   );
-  const hasCandidates = candidateGroups !== null;
-  const hasSelection = selectionPlan !== null;
   const hasExecutable = executablePlan !== null;
   const flowSteps = useMemo(
     () =>
       getMultiTrackFlowSteps({
         hasTracks,
         isClickReviewComplete,
-        hasCandidates,
-        hasSelection,
         hasExecutable,
-        isPlanning: isPlanning || isApplyingPlan,
         isAnalyzing,
         copy,
         statusCopy,
       }).map((step) =>
-        step.number === currentStep && step.state !== "locked"
+        step.number === currentStep
           ? { ...step, status: statusCopy.current }
-          : step,
+          : isRendering || isApplyingPlan
+            ? { ...step, state: "locked" as const, status: statusCopy.locked }
+            : step,
       ),
     [
       copy,
       currentStep,
-      hasCandidates,
       hasExecutable,
       isClickReviewComplete,
-      hasSelection,
       hasTracks,
       isApplyingPlan,
+      isRendering,
       isAnalyzing,
-      isPlanning,
       statusCopy,
     ],
   );
@@ -288,17 +308,18 @@ export function MultiTrackPlanner({
     const step = flowSteps.find((item) => item.number === stepNumber);
 
     if (!isRendering && step && step.state !== "locked") {
+      if (stepNumber !== currentStep && isPlanning) cancelPlanning();
       setCurrentStep(stepNumber);
     }
   };
-  const canGoBack = currentStep > 1 && !isRendering;
+  const canGoBack = currentStep > 1 && !isRendering && !isApplyingPlan;
   const canGoNext =
     currentStep === 1
       ? hasTracks && !isAnalyzing
       : currentStep === 2
         ? hasTracks && isClickReviewComplete && !isAnalyzing
         : currentStep === 3
-        ? hasTracks &&
+        ? isClickReviewComplete &&
           canScore &&
           scoredCandidateGroups.length > 0 &&
           missingCandidateCount === 0 &&
@@ -316,8 +337,15 @@ export function MultiTrackPlanner({
     setRenderError(null);
   };
 
+  const cancelPlanning = () => {
+    planController.current?.abort();
+    setIsPlanning(false);
+    setIsApplyingPlan(false);
+  };
+
   const resetPlanningOutput = () => {
-    setCandidateGroups(null);
+    cancelPlanning();
+    setError(null);
     setSelectionPlan(null);
     setExecutablePlan(null);
     setSelectedTrackAudioMap({});
@@ -391,8 +419,6 @@ export function MultiTrackPlanner({
     setIsAnalyzing(true);
     setAnalysisMessage({ kind: "preparing", count: importEntries.length });
     setError(null);
-    resetPlanningOutput();
-
     const importedTracks: TrackFeature[] = [];
     const stageTimings: Partial<Record<keyof AnalysisTimings, number>> = {};
     let failures = 0;
@@ -431,6 +457,7 @@ export function MultiTrackPlanner({
           );
 
           await new Promise((resolve) => window.requestAnimationFrame(resolve));
+          if (analysisController.signal.aborted) return;
           const analysis = await getAnalysisQueue().enqueue(
             createMultiTrackAnalysisInput(
               decoded.audioBuffer,
@@ -466,6 +493,7 @@ export function MultiTrackPlanner({
           const detectedBpm = analysis.detectedBpm
             ? normalizeBpm(analysis.detectedBpm)
             : null;
+          const filenameBpm = sourceKind === "raw" ? parseStandardizedTrackCadence(file.name) : null;
           const track: TrackFeature = {
             trackId,
             importKey,
@@ -477,10 +505,11 @@ export function MultiTrackPlanner({
             embeddedCadenceBpm,
             durationSec: decoded.durationSec,
             detectedBpm,
+            filenameBpm,
             bpmCandidates:
               embeddedCadenceBpm !== null
                 ? createStandardizedBpmCandidates(embeddedCadenceBpm)
-                : createPlanningBpmCandidates(detectedBpm),
+                : createPlanningBpmCandidates(detectedBpm ?? filenameBpm),
             beatConfidence: embeddedCadenceBpm !== null ? 1 : null,
             tempoStability: embeddedCadenceBpm !== null ? 1 : null,
             rawEnergyFeatures: analysis.rawEnergyFeatures,
@@ -493,6 +522,7 @@ export function MultiTrackPlanner({
             energyStructure: analysis.energyStructure,
           };
 
+          if (!importedTracks.length) resetPlanningOutput();
           importedTracks.push(track);
           setTracks((current) => normalizeTrackEnergy([...current, track]));
           setTrackFileMap((current) => ({ ...current, [trackId]: file }));
@@ -529,6 +559,11 @@ export function MultiTrackPlanner({
       if (importedTracks.length === 0 && tracks.length === 0) {
         setError({ kind: "noDecodedFiles" });
       }
+    } catch {
+      if (requestId === importRequestIdRef.current) {
+        setAnalysisMessage(null);
+        setError({ kind: "noDecodedFiles" });
+      }
     } finally {
       if (requestId === importRequestIdRef.current) {
         setIsAnalyzing(false);
@@ -536,7 +571,16 @@ export function MultiTrackPlanner({
     }
   };
 
+  const stopImport = () => {
+    importRequestIdRef.current += 1;
+    analysisAbortControllerRef.current?.abort();
+    setIsAnalyzing(false);
+    setAnalysisMessage(null);
+    if (tracks.length) setCurrentStep(2);
+  };
+
   const handleClearLibrary = () => {
+    setUseAI(false);
     importRequestIdRef.current += 1;
     analysisAbortControllerRef.current?.abort();
     setCurrentStep(1);
@@ -549,6 +593,11 @@ export function MultiTrackPlanner({
   };
 
   const handleRemoveTrack = (trackId: string) => {
+    if (tracks.length === 1) {
+      handleClearLibrary();
+      return;
+    }
+    setAnalysisMessage(null);
     setTracks((current) =>
       normalizeTrackEnergy(current.filter((track) => track.trackId !== trackId)),
     );
@@ -557,6 +606,13 @@ export function MultiTrackPlanner({
       delete next[trackId];
       return next;
     });
+    resetPlanningOutput();
+  };
+
+  const handleTrackTempoChange = (trackId: string, bpm: number | null) => {
+    setTracks((current) => current.map((track) =>
+      track.trackId === trackId ? setManualTrackBpm(track, bpm) : track,
+    ));
     resetPlanningOutput();
   };
 
@@ -580,23 +636,9 @@ export function MultiTrackPlanner({
     resetPlanningOutput();
   };
 
-  const handleScoreCandidates = (): CandidateGroup[] | null => {
-    if (!canScore) {
-      return null;
-    }
-
-    const nextCandidateGroups = scoredCandidateGroups;
-
-    setCandidateGroups(nextCandidateGroups);
-    setSelectionPlan(null);
-    setExecutablePlan(null);
-    resetRenderedOutput();
-
-    return nextCandidateGroups;
-  };
-
   const buildLoadedExecutablePlan = async (
     nextSelectionPlan: OpenAISelectionPlan,
+    signal: AbortSignal,
     shouldTrimToPlanDuration: boolean = trimToPlanDuration,
   ) => {
     const baseExecutablePlan = applyClickSettingsToPlan(
@@ -604,7 +646,7 @@ export function MultiTrackPlanner({
         runningPlan: selectedPlan,
         tracks,
         selectionPlan: nextSelectionPlan,
-        crossfadeSec: DEFAULT_CROSSFADE_SEC,
+        crossfadeSec: DEFAULT_MIX_CROSSFADE_SEC,
         allowLoop: true,
         trimToPlanDuration: shouldTrimToPlanDuration,
       }),
@@ -615,12 +657,16 @@ export function MultiTrackPlanner({
       baseExecutablePlan,
       trackFileMap,
       audioContext,
+      signal,
+      selectedTrackAudioMap,
     );
+    if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
 
     return {
       executablePlan: applyAutomaticBeatSyncToPlan(
         baseExecutablePlan,
         nextTrackAudioMap,
+        tracks,
       ),
       trackAudioMap: nextTrackAudioMap,
     };
@@ -629,12 +675,18 @@ export function MultiTrackPlanner({
   const applySelectionPlan = async (
     nextSelectionPlan: OpenAISelectionPlan,
     targetVariantId: MixPlanStrategy = activeVariantId,
+    shouldTrim: boolean = trimToPlanDuration,
   ) => {
+    const controller = new AbortController();
+    planController.current = controller;
     setIsApplyingPlan(true);
     setError(null);
 
     try {
-      const loaded = await buildLoadedExecutablePlan(nextSelectionPlan);
+      const loaded = await buildLoadedExecutablePlan(nextSelectionPlan, controller.signal, shouldTrim);
+      if (controller.signal.aborted) return;
+      setActiveVariantId(targetVariantId);
+      setTrimToPlanDuration(shouldTrim);
       setSelectionPlan(nextSelectionPlan);
       setExecutablePlan(loaded.executablePlan);
       setSelectedTrackAudioMap(loaded.trackAudioMap);
@@ -644,9 +696,9 @@ export function MultiTrackPlanner({
             ? {
                 ...variant,
                 selectionPlan: nextSelectionPlan,
-                summary: summarizeSelectionPlan(
-                  nextSelectionPlan,
-                  candidateGroups ?? [],
+                summary: summarizePlayback(
+                  loaded.executablePlan.blocks,
+                  scoredCandidateGroups,
                 ),
               }
             : variant,
@@ -654,29 +706,23 @@ export function MultiTrackPlanner({
       );
       resetRenderedOutput();
     } catch (planningError) {
+      if (controller.signal.aborted) return;
       setError({
         kind: "planning",
         message: planningError instanceof Error ? planningError.message : null,
       });
     } finally {
-      setIsApplyingPlan(false);
+      if (!controller.signal.aborted) setIsApplyingPlan(false);
     }
   };
 
-  const handleGenerateMixPlan = async (
-    planningGroups: CandidateGroup[] | null = candidateGroups,
-  ): Promise<boolean> => {
-    const canGeneratePlan =
-      planningGroups !== null &&
-      planningGroups.length > 0 &&
-      planningGroups.every((group) => group.topCandidates.length > 0) &&
-      !isPlanning &&
-      !isApplyingPlan;
-
-    if (!planningGroups || !canGeneratePlan) {
-      return false;
-    }
-
+  const handleGenerateMixPlan = async () => {
+    const controller = new AbortController();
+    planController.current = controller;
+    const { signal } = controller;
+    // Pin the settings used by this mix when the player is edited later.
+    setPlanSettings(planSettings);
+    const planningGroups = scoredCandidateGroups;
     setIsPlanning(true);
     setError(null);
 
@@ -694,22 +740,19 @@ export function MultiTrackPlanner({
           preferFolderVariety: DEFAULT_SEQUENCE_RULES.preferFolderVariety,
         },
       };
-      let nextSelectionPlan: OpenAISelectionPlan;
-      let nextPlannerSource: PlannerResultSource;
+      let nextSelectionPlan: OpenAISelectionPlan | null = null;
 
-      try {
-        nextSelectionPlan = await new HttpMixPlannerClient(
-          PLANNER_API_BASE_URL,
-        ).createSelectionPlan(plannerInput);
-        nextPlannerSource = "gpt";
-      } catch (planningError) {
-        console.warn("GPT planner unavailable; using local planner.", planningError);
-        nextSelectionPlan = await new MockMixPlannerClient().createSelectionPlan(
-          plannerInput,
-        );
-        nextPlannerSource = "local";
+      if (useAI) {
+        try {
+          nextSelectionPlan = await new HttpMixPlannerClient(
+            PLANNER_API_BASE_URL,
+          ).createSelectionPlan(plannerInput, signal);
+        } catch {
+          // A missing or invalid ranking leaves local scoring in control.
+        }
       }
 
+      if (signal.aborted) return;
       const nextVariants = createMixPlanVariants({
         runningPlan: selectedPlan,
         tracks,
@@ -727,7 +770,9 @@ export function MultiTrackPlanner({
 
       const loaded = await buildLoadedExecutablePlan(
         balancedVariant.selectionPlan,
+        signal,
       );
+      if (signal.aborted) return;
 
       if (loaded.executablePlan.blocks.length === 0) {
         throw new Error(copy.actions.planningError);
@@ -738,10 +783,12 @@ export function MultiTrackPlanner({
       setSelectionPlan(balancedVariant.selectionPlan);
       setExecutablePlan(loaded.executablePlan);
       setSelectedTrackAudioMap(loaded.trackAudioMap);
-      setPlannerResultSource(nextPlannerSource);
+      setPlannerResultSource(nextSelectionPlan ? "gpt" : useAI ? "fallback" : "local");
+      if (!nextSelectionPlan) setUseAI(false);
       resetRenderedOutput();
-      return true;
+      setCurrentStep(4);
     } catch (planningError) {
+      if (signal.aborted) return;
       setError(
         {
           kind: "planning",
@@ -749,9 +796,8 @@ export function MultiTrackPlanner({
             planningError instanceof Error ? planningError.message : null,
         },
       );
-      return false;
     } finally {
-      setIsPlanning(false);
+      if (!signal.aborted) setIsPlanning(false);
     }
   };
 
@@ -762,7 +808,7 @@ export function MultiTrackPlanner({
       return;
     }
 
-    setActiveVariantId(variantId);
+    if (variantId === activeVariantId) return;
     await applySelectionPlan(variant.selectionPlan, variantId);
   };
 
@@ -785,24 +831,7 @@ export function MultiTrackPlanner({
       return;
     }
 
-    setTrimToPlanDuration(shouldTrim);
-    setIsApplyingPlan(true);
-    setError(null);
-
-    try {
-      const loaded = await buildLoadedExecutablePlan(selectionPlan, shouldTrim);
-      setExecutablePlan(loaded.executablePlan);
-      setSelectedTrackAudioMap(loaded.trackAudioMap);
-      resetRenderedOutput();
-    } catch (planningError) {
-      setTrimToPlanDuration(!shouldTrim);
-      setError({
-        kind: "planning",
-        message: planningError instanceof Error ? planningError.message : null,
-      });
-    } finally {
-      setIsApplyingPlan(false);
-    }
+    await applySelectionPlan(selectionPlan, activeVariantId, shouldTrim);
   };
 
   const handleNext = async () => {
@@ -821,21 +850,10 @@ export function MultiTrackPlanner({
     }
 
     if (currentStep === 3) {
-      const planningGroups = candidateGroups ?? handleScoreCandidates();
-      const missingCount =
-        planningGroups?.filter((group) => group.topCandidates.length === 0)
-          .length ?? 0;
-
-      if (missingCount > 0) {
-        setError({
-          kind: "planning",
-          message: copy.candidates.coverageMissing(missingCount),
-        });
-        return;
-      }
-
-      if (await handleGenerateMixPlan(planningGroups)) {
+      if (hasExecutable) {
         setCurrentStep(4);
+      } else {
+        await handleGenerateMixPlan();
       }
       return;
     }
@@ -846,20 +864,18 @@ export function MultiTrackPlanner({
   };
 
   const renderMixBuffer = async (
-    plan: ExecutableMixPlan | null = executablePlan,
-  ): Promise<AudioBuffer | null> => {
-    if (!plan) {
-      return null;
-    }
-
+    plan: ExecutableMixPlan,
+    signal: AbortSignal,
+  ): Promise<AudioBuffer> => {
     const audioContext = await getAudioContext();
     const renderedBuffer = await renderExecutableMixPlan({
       audioContext,
       trackAudioMap: selectedTrackAudioMap,
+      signal,
       plan,
     });
 
-    setRenderedMixBuffer(renderedBuffer);
+    if (!signal.aborted) setRenderedMixBuffer(renderedBuffer);
     return renderedBuffer;
   };
 
@@ -868,25 +884,30 @@ export function MultiTrackPlanner({
     artworkFile,
     generatedCoverInput,
   }: MultiTrackExportSettings) => {
-    if (!executablePlan) {
+    if (!executablePlan || exportController.current) {
       return;
     }
 
+    const controller = new AbortController();
+    exportController.current = controller;
+    const { signal } = controller;
     setRenderIntent("export");
     setExportRenderPhase("mix");
     setRenderError(null);
 
     try {
       await waitForNextPaint();
+      if (signal.aborted) return;
       const renderedBuffer =
-        renderedMixBuffer ?? (await renderMixBuffer(executablePlan));
+        renderedMixBuffer ?? (await renderMixBuffer(executablePlan, signal));
 
-      if (!renderedBuffer) {
+      if (!renderedBuffer || signal.aborted) {
         return;
       }
 
       setExportRenderPhase("artwork");
       await waitForNextPaint();
+      if (signal.aborted) return;
       const artwork = artworkFile
         ? {
             data: new Uint8Array(await artworkFile.arrayBuffer()),
@@ -896,15 +917,18 @@ export function MultiTrackPlanner({
 
       setExportRenderPhase("encode");
       await waitForNextPaint();
-      const blob = audioBufferToWavBlob(renderedBuffer, {
+      if (signal.aborted) return;
+      const blob = await encodeWav(renderedBuffer, {
         title: fileName.replace(/\.wav$/i, ""),
         artwork,
-      });
-      downloadBlob(blob, fileName);
+      }, signal);
+      if (!signal.aborted) downloadBlob(blob, fileName);
     } catch (renderingError) {
+      if (signal.aborted) return;
       console.error(renderingError);
       setRenderError(copy.executable.renderError);
     } finally {
+      exportController.current = null;
       setRenderIntent(null);
       setExportRenderPhase(null);
     }
@@ -938,8 +962,28 @@ export function MultiTrackPlanner({
         <div className="stage">
           <div className="stage-intro">
             <span>Step {currentStep}</span>
-            <h2 className="stage-title">{stepHint.title}</h2>
-            <p className="stage-hint">{stepHint.hint}</p>
+            <h2 className="stage-title" tabIndex={-1} ref={stepTitleRef}>{stepHint.title}</h2>
+            <p className="stage-hint">
+              {typeof stepHint.hint === "function"
+                ? stepHint.hint(selectedPlan.totalDurationSec / 60, selectedPlan.segments.map(s => s.targetCadence))
+                : stepHint.hint}
+            </p>
+            {selectedPlan.planId !== incomingPlan.planId && (
+              <button
+                type="button"
+                className="secondary-action"
+                disabled={isRendering}
+                onClick={() => {
+                  resetPlanningOutput();
+                  setPlanSettings(null);
+                  setCurrentStep((step) => Math.min(step, 3));
+                }}
+              >
+                Use player plan · {incomingPlan.totalDurationSec / 60} min · {playerPlan.mode === "constant"
+                  ? playerPlan.constant.bpm + " BPM"
+                  : playerPlan.custom.parts.length + " stages"}
+              </button>
+            )}
           </div>
 
           <div className="stage-panel multi-stage-panel">
@@ -958,43 +1002,35 @@ export function MultiTrackPlanner({
                 </div>
 
                 <div className="source-workspace multi-library-source-workspace">
-                  <div className="source-method-intro">
-                    <div>
-                      <span className="source-method-kicker">
-                        {copy.upload.standardizedKicker}
-                      </span>
-                      <h3>{copy.upload.standardizedTitle}</h3>
-                      <p>{copy.upload.standardizedHint}</p>
-                    </div>
+                  <div className="multi-import-options">
+                    {(["files", "folder"] as const).map((option) => {
+                      const folder = option === "folder";
+                      const Icon = folder ? FolderOpen : FileAudio;
+                      return (
+                        <label key={option} className="drop-zone compact-drop-zone multi-drop-zone">
+                          <input
+                            {...(folder ? DIRECTORY_INPUT_PROPS : {})}
+                            type="file"
+                            multiple
+                            accept=".mp3,.wav,.m4a,.aac"
+                            disabled={isAnalyzing}
+                            onChange={(event) => {
+                              void handleFilesSelect(event.target.files);
+                              event.currentTarget.value = "";
+                            }}
+                          />
+                          <span className="drop-icon"><Icon size={24} aria-hidden="true" /></span>
+                          <span className="drop-copy">
+                            <strong>{folder ? copy.upload.chooseFolder : copy.upload.chooseFiles}</strong>
+                            <small>{folder ? copy.upload.standardizedTabHint : copy.upload.formats}</small>
+                          </span>
+                        </label>
+                      );
+                    })}
                   </div>
-                  <label
-                    className={`drop-zone compact-drop-zone multi-drop-zone${
-                      isAnalyzing ? " is-importing" : ""
-                    }`}
-                  >
-                    <input
-                      {...DIRECTORY_INPUT_PROPS}
-                      type="file"
-                      multiple
-                      accept="audio/*,.mp3,.wav,.m4a,.aac"
-                      disabled={isAnalyzing}
-                      onChange={(event) => {
-                        void handleFilesSelect(event.target.files);
-                        event.currentTarget.value = "";
-                      }}
-                    />
-                    <span className="drop-icon">
-                      <FolderOpen size={24} aria-hidden="true" />
-                    </span>
-                    <span className="drop-copy">
-                      <strong>
-                        {isAnalyzing
-                          ? copy.upload.analyzingAudio
-                          : copy.upload.chooseFolder}
-                      </strong>
-                      <small>{copy.upload.standardizedFileRule}</small>
-                    </span>
-                    {isAnalyzing ? (
+                  <p className="multi-planner-hint">{copy.upload.hint}</p>
+                  {isAnalyzing ? (
+                    <>
                       <span
                         className="multi-import-progress"
                         role="status"
@@ -1038,9 +1074,14 @@ export function MultiTrackPlanner({
                           <span style={{ width: `${importProgress ?? 0}%` }} />
                         </span>
                       </span>
-                    ) : null}
-                  </label>
-                  {tracks.length > 0 ? (
+                      <button type="button" className="secondary-action" onClick={stopImport}>
+                        {copy.upload.stopImport}
+                      </button>
+                    </>
+                  ) : analysisMessageText ? (
+                    <p role="status">{analysisMessageText}</p>
+                  ) : null}
+                  {tracks.length > 0 && !isAnalyzing ? (
                     <div className="multi-library-clear-row">
                       <button
                         type="button"
@@ -1055,7 +1096,7 @@ export function MultiTrackPlanner({
                   ) : null}
                 </div>
 
-                {errorText ? <p className="error-text">{errorText}</p> : null}
+                {errorText ? <p role="status" className="error-text">{errorText}</p> : null}
               </section>
               </>
             ) : null}
@@ -1068,15 +1109,18 @@ export function MultiTrackPlanner({
                     copy={copy.tracks}
                     onRemove={handleRemoveTrack}
                     onEmbeddedClickChange={handleEmbeddedClickChange}
+                    onTempoChange={handleTrackTempoChange}
                   />
                 ) : null}
-                {errorText ? <p className="error-text">{errorText}</p> : null}
+                {errorText ? <p role="status" className="error-text">{errorText}</p> : null}
               </>
             ) : null}
 
             {currentStep === 3 ? (
               <>
                 <RunningPlanSelector
+                  durationError={durationError}
+                  onSubmit={() => void handleNext()}
                   plan={selectedPlan}
                   settings={planSettings}
                   copy={copy.runningPlan}
@@ -1084,32 +1128,59 @@ export function MultiTrackPlanner({
                   coverageCopy={copy.coverage}
                   onChange={handlePlanChange}
                 />
-                {errorText ? <p className="error-text">{errorText}</p> : null}
+                <div className="panel multi-planner-option">
+                  <label htmlFor="multi-use-ai">
+                    <input
+                      type="checkbox"
+                      id="multi-use-ai"
+                      checked={useAI}
+                      disabled={!hasRankingChoice}
+                      aria-describedby="multi-ai-hint"
+                      onChange={(event) => {
+                        setUseAI(event.target.checked);
+                        resetPlanningOutput();
+                      }}
+                    />
+                    {copy.actions.openaiPlanner}
+                  </label>
+                  <p id="multi-ai-hint" className="multi-planner-hint">
+                    {hasRankingChoice ? copy.actions.openaiPlannerHint : copy.actions.noRankingChoice}
+                  </p>
+                  {isPlanning ? (
+                    <button type="button" className="secondary-action" onClick={cancelPlanning}>
+                      {copy.actions.cancel}
+                    </button>
+                  ) : null}
+                </div>
+                {errorText ? <p role="status" className="error-text">{errorText}</p> : null}
               </>
             ) : null}
 
-            {currentStep === 4 && candidateGroups && executablePlan ? (
+            {currentStep === 4 && executablePlan ? (
               <div className="step-four-workspace">
+                {plannerResultSource === "fallback" ? (
+                  <p role="status" className="multi-planner-hint">{copy.actions.fallback}</p>
+                ) : null}
                 {planVariants.length > 0 && plannerResultSource ? (
                   <PlanVariantPicker
                     variants={planVariants}
                     activeVariantId={activeVariantId}
                     isBusy={isApplyingPlan || isPlanning}
-                    source={plannerResultSource}
+                    source={plannerResultSource === "gpt" ? "gpt" : "local"}
                     copy={copy.variants}
                     onSelect={(variantId) => {
                       void handleSelectVariant(variantId);
                     }}
                   />
                 ) : null}
-                {selectionPlan && candidateGroups ? (
+                {selectionPlan ? (
                   <MixPlanEditor
                     runningPlan={selectedPlan}
                     selectionPlan={selectionPlan}
                     executablePlan={executablePlan}
                     trimToPlanDuration={trimToPlanDuration}
                     tracks={tracks}
-                    candidateGroups={candidateGroups}
+                    candidateGroups={scoredCandidateGroups}
                     isBusy={isApplyingPlan || isPlanning}
                     copy={copy.editor}
                     analysisCopy={copy.candidates}
@@ -1122,22 +1193,26 @@ export function MultiTrackPlanner({
                     }}
                   />
                 ) : null}
-                {errorText ? <p className="error-text">{errorText}</p> : null}
+                {errorText ? <p role="status" className="error-text">{errorText}</p> : null}
               </div>
             ) : null}
 
-            {currentStep === 5 && executablePlan ? (
-              <ExecutableMixPlanView
-                executablePlan={executablePlan}
-                planModeLabel={copy.runningPlan.modes[planSettings.mode]}
-                planningDirectionLabel={copy.variants.names[activeVariantId]}
-                copy={copy.executable}
-                isRendering={isRendering}
-                renderIntent={renderIntent}
-                exportRenderPhase={exportRenderPhase}
-                renderError={renderError}
-                onExportWav={(settings) => void handleExportMixWav(settings)}
-              />
+            {executablePlan ? (
+              <div hidden={currentStep !== 5}>
+                <ExecutableMixPlanView
+                  active={active && currentStep === 5}
+                  trackAudioMap={selectedTrackAudioMap}
+                  executablePlan={executablePlan}
+                  planModeLabel={copy.runningPlan.modes[planSettings.mode]}
+                  planningDirectionLabel={copy.variants.names[activeVariantId]}
+                  copy={copy.executable}
+                  isRendering={isRendering}
+                  renderIntent={renderIntent}
+                  exportRenderPhase={exportRenderPhase}
+                  renderError={renderError}
+                  onExportWav={(settings) => void handleExportMixWav(settings)}
+                />
+              </div>
             ) : null}
           </div>
 
@@ -1147,7 +1222,7 @@ export function MultiTrackPlanner({
                 type="button"
                 className="secondary-action"
                 disabled={!canGoBack}
-                onClick={() => setCurrentStep((step) => Math.max(1, step - 1))}
+                onClick={() => goToStep(currentStep - 1)}
               >
                 <ChevronLeft size={18} aria-hidden="true" />
                 {navCopy.back}
@@ -1158,17 +1233,17 @@ export function MultiTrackPlanner({
             </span>
             {currentStep < 5 ? (
               <button
-                type="button"
+                key={currentStep}
+                type={currentStep === 3 ? "submit" : "button"}
+                form={currentStep === 3 ? "running-plan-settings" : undefined}
                 className="primary-action"
                 disabled={!canGoNext}
-                onClick={() => {
-                  void handleNext();
-                }}
+                onClick={currentStep === 3 ? undefined : () => void handleNext()}
               >
                 {currentStep === 3 && isPlanning
                   ? copy.actions.generating
-                  : currentStep === 3
-                    ? copy.actions.generateMixPlan
+                  : currentStep === 3 && !hasExecutable
+                    ? useAI ? copy.actions.generateAIMixPlan : copy.actions.generateMixPlan
                     : navCopy.next}
                 <ChevronRight size={18} aria-hidden="true" />
               </button>
@@ -1203,7 +1278,9 @@ function applyClickSettingsToPlan(
 function applyAutomaticBeatSyncToPlan(
   plan: ExecutableMixPlan,
   trackAudioMap: TrackAudioMap,
+  tracks: TrackFeature[],
 ): ExecutableMixPlan {
+  const songTempoById = new Map(tracks.map((track) => [track.trackId, getTrackTempo(track)]));
   const offsetBySyncKey = new Map<string, number>();
 
   return {
@@ -1220,7 +1297,7 @@ function applyAutomaticBeatSyncToPlan(
 
       if (offsetMs === undefined) {
         const sync = sourceBuffer
-          ? estimateAutoBeatSync(sourceBuffer, playbackRate, block.targetCadence)
+          ? estimateAutoBeatSync(sourceBuffer, playbackRate, block.targetCadence, songTempoById.get(block.trackId) ?? undefined)
           : null;
 
         offsetMs = sync?.offsetMs ?? 0;
@@ -1242,11 +1319,18 @@ async function loadTrackAudioForPlan(
   plan: ExecutableMixPlan,
   trackFileMap: TrackFileMap,
   audioContext: AudioContext,
+  signal: AbortSignal,
+  previous: TrackAudioMap,
 ): Promise<TrackAudioMap> {
   const trackIds = [...new Set(plan.blocks.map((block) => block.trackId))];
   const result: TrackAudioMap = {};
 
   for (const trackId of trackIds) {
+    if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
+    if (previous[trackId]) {
+      result[trackId] = previous[trackId];
+      continue;
+    }
     const file = trackFileMap[trackId];
 
     if (!file) {
@@ -1325,20 +1409,14 @@ function formatAnalysisMessage(
 function getMultiTrackFlowSteps({
   hasTracks,
   isClickReviewComplete,
-  hasCandidates,
-  hasSelection,
   hasExecutable,
-  isPlanning,
   isAnalyzing,
   copy,
   statusCopy,
 }: {
   hasTracks: boolean;
   isClickReviewComplete: boolean;
-  hasCandidates: boolean;
-  hasSelection: boolean;
   hasExecutable: boolean;
-  isPlanning: boolean;
   isAnalyzing: boolean;
   copy: MultiTrackCopy;
   statusCopy: AppCopy["flow"]["statuses"];
@@ -1402,30 +1480,18 @@ function getMultiTrackFlowSteps({
     {
       number: 3,
       label: copy.flow.labels.buildPlan,
-      status: hasCandidates
+      status: hasExecutable
         ? statusCopy.done
-        : hasTracks
+        : isClickReviewComplete
           ? statusCopy.ready
           : statusCopy.locked,
-      state: hasCandidates ? "complete" : hasTracks ? "ready" : "locked",
+      state: hasExecutable ? "complete" : isClickReviewComplete ? "ready" : "locked",
     },
     {
       number: 4,
       label: copy.flow.labels.reviewPlan,
-      status: hasSelection
-        ? statusCopy.done
-        : hasCandidates
-          ? isPlanning
-            ? statusCopy.current
-            : statusCopy.ready
-          : statusCopy.locked,
-      state: hasSelection
-        ? "complete"
-        : hasCandidates
-          ? isPlanning
-            ? "current"
-            : "ready"
-          : "locked",
+      status: hasExecutable ? statusCopy.done : statusCopy.locked,
+      state: hasExecutable ? "complete" : "locked",
     },
     {
       number: 5,
@@ -1460,22 +1526,6 @@ function formatPlannerError(
   }
 
   return error.message ?? copy.actions.planningError;
-}
-
-function createPlanningBpmCandidates(detectedBpm: number | null): BpmCandidate[] {
-  if (detectedBpm === null || !Number.isFinite(detectedBpm)) {
-    return [];
-  }
-
-  return getBpmCandidates(detectedBpm)
-    .filter(
-      (candidate) =>
-        candidate.relation !== "1:2" && candidate.relation !== "2:3",
-    )
-    .map((candidate) => ({
-      bpm: candidate.value,
-      interpretation: candidate.relation,
-    }));
 }
 
 function createTrackId(

@@ -2,7 +2,6 @@ import type { BpmCandidateSource } from "../audio/bpmCandidates";
 import type { AccentEvery, ClickStyle } from "../audio/types";
 
 export type SingleTrackSessionSettings = {
-  targetBpm: number;
   preferredDetector: BpmCandidateSource | null;
   masterGain: number;
   clickVolume: number;
@@ -13,7 +12,6 @@ export type SingleTrackSessionSettings = {
 const STORAGE_KEY = "run-tempo:single-track-settings:v1";
 
 export const DEFAULT_SINGLE_TRACK_SESSION_SETTINGS: SingleTrackSessionSettings = {
-  targetBpm: 180,
   preferredDetector: null,
   masterGain: 1,
   clickVolume: 1,
@@ -62,7 +60,6 @@ function isSessionSettings(value: unknown): value is SingleTrackSessionSettings 
 
   const settings = value as Partial<SingleTrackSessionSettings>;
   return (
-    isNumberInRange(settings.targetBpm, 40, 240) &&
     (settings.preferredDetector === null ||
       DETECTOR_SOURCES.includes(settings.preferredDetector as BpmCandidateSource)) &&
     isNumberInRange(settings.masterGain, 0, 2) &&

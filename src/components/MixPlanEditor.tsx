@@ -1,5 +1,5 @@
 import { useState, type DragEvent } from "react";
-import { GripVertical, Info, Repeat2 } from "lucide-react";
+import { ArrowUp, ArrowDown, GripVertical, Info, Repeat2 } from "lucide-react";
 import type {
   BpmInterpretation,
   CandidateScore,
@@ -76,7 +76,7 @@ export function MixPlanEditor({
   ) => {
     event.preventDefault();
 
-    if (dragSelection?.segmentId === segmentId) {
+    if (!isBusy && dragSelection?.segmentId === segmentId) {
       onMove(segmentId, dragSelection.index, targetIndex);
     }
 
@@ -133,9 +133,10 @@ export function MixPlanEditor({
           );
           const hasAutomaticRepeats =
             playbackBlocks.length > segmentPlan.rankedTrackSelections.length;
-          const hasPlaybackAdjustment =
-            hasAutomaticRepeats ||
-            Math.abs(executablePlan.totalDurationSec - runningPlan.totalDurationSec) > 0.05;
+          const skipsRankedTracks = playbackBlocks.length < segmentPlan.rankedTrackSelections.length;
+          const extendsPlan = playbackBlocks.some((block) => block.mixEndSec > segment.endSec + 0.05);
+          const hasPlaybackAdjustment = hasAutomaticRepeats || skipsRankedTracks || extendsPlan;
+          const playedHere = new Set<string>();
 
           return (
             <section className="sequence-group" key={segmentPlan.segmentId}>
@@ -159,7 +160,7 @@ export function MixPlanEditor({
                     <li
                       className={`sequence-row ${dragging ? "dragging" : ""} ${dragTarget ? "drag-target" : ""}`}
                       draggable={!isBusy}
-                      key={`${selection.trackId}-${index}`}
+                      key={selection.trackId}
                       onDragStart={() =>
                         setDragSelection({ segmentId: segmentPlan.segmentId, index })
                       }
@@ -175,7 +176,25 @@ export function MixPlanEditor({
                         <GripVertical size={18} />
                         <span className="sr-only">{copy.drag}</span>
                       </span>
-                      <span className="sequence-index">{index + 1}</span>
+                      <div className="sequence-position">
+                        <span className="sequence-index">{index + 1}</span>
+                        {segmentPlan.rankedTrackSelections.length > 1 && (
+                          <div>
+                            {[-1, 1].map((direction) => {
+                              const to = index + direction;
+                              const Icon = direction < 0 ? ArrowUp : ArrowDown;
+                              return (
+                                <button
+                                  type="button" key={direction}
+                                  aria-label={copy.moveTrack(tracksById.get(selection.trackId)?.fileName ?? selection.trackId, direction)}
+                                  disabled={isBusy || to < 0 || to >= segmentPlan.rankedTrackSelections.length}
+                                  onClick={() => onMove(segmentPlan.segmentId, index, to)}
+                                ><Icon size={14} aria-hidden="true" /></button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
                       <div className="sequence-track-copy">
                         <strong>{tracksById.get(selection.trackId)?.fileName ?? selection.trackId}</strong>
                       </div>
@@ -217,7 +236,7 @@ export function MixPlanEditor({
                       <small>
                         {hasAutomaticRepeats
                           ? copy.playbackOrderHint
-                          : copy.extendedPlaybackHint}
+                          : skipsRankedTracks ? copy.skippedTracksHint : copy.extendedPlaybackHint}
                       </small>
                     </div>
                     <span className="sequence-block-count">
@@ -226,9 +245,8 @@ export function MixPlanEditor({
                   </div>
                   <ol className="sequence-playback-order">
                     {playbackBlocks.map((block, blockIndex) => {
-                      const isRepeat = playbackBlocks
-                        .slice(0, blockIndex)
-                        .some((previousBlock) => previousBlock.trackId === block.trackId);
+                      const isRepeat = playedHere.has(block.trackId);
+                      playedHere.add(block.trackId);
 
                       return (
                         <li

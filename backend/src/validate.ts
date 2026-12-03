@@ -1,6 +1,5 @@
 import { ZodError } from "zod";
 import {
-  BpmInterpretationSchema,
   OpenAISelectionPlanSchema,
   PlannerInputSchema,
   type CandidateScore,
@@ -12,7 +11,6 @@ import {
 type SegmentPlan = OpenAISelectionPlan["segmentPlans"][number];
 type TrackSelection = SegmentPlan["rankedTrackSelections"][number];
 
-const MIN_REQUIRED_CLICK_VOLUME = 0.1;
 const REQUIRED_CLICK_STYLE: TrackSelection["metronomePreference"]["clickStyle"] =
   "sharp_beep";
 const REQUIRED_ACCENT_EVERY: TrackSelection["metronomePreference"]["accentEvery"] = 4;
@@ -47,232 +45,81 @@ export function repairAndValidateOpenAISelectionPlan(
     );
   }
 
-  const normalized = normalizeOpenAIPlan(raw, input);
-  const repaired = repairPlanAgainstInput(normalized, input);
-  const parsed = OpenAISelectionPlanSchema.safeParse(repaired);
-
-  if (!parsed.success) {
-    throw new PlannerOutputValidationError(
-      `OpenAI output failed validation after repair: ${formatZodError(parsed.error)}`,
-    );
+  const rankings = new Map<string, string[]>();
+  for (const group of Array.isArray(raw.segmentPlans) ? raw.segmentPlans : []) {
+    if (!isRecord(group) || typeof group.segmentId !== "string" ||
+        !Array.isArray(group.trackIds)) continue;
+    rankings.set(group.segmentId, [
+      ...(rankings.get(group.segmentId) ?? []),
+      ...group.trackIds.filter((id): id is string => typeof id === "string"),
+    ]);
   }
 
-  return parsed.data;
-}
+  const candidatesBySegment = new Map(input.topCandidatesBySegment.map(
+    (group) => [group.segmentId, group.topCandidates],
+  ));
+  const used = new Set<string>();
+  const segments = input.runningPlan.segments.map((segment) => {
+    const candidates = [...(candidatesBySegment.get(segment.segmentId) ?? [])]
+      .sort((a, b) => b.totalScore - a.totalScore);
+    const remaining = new Map(candidates.map((candidate) => [candidate.trackId, candidate]));
+    const rankedTrackSelections: TrackSelection[] = [];
+    const add = (trackId: string): boolean => {
+      if (rankedTrackSelections.length >= input.rules.maxTracksPerSegment) {
+        return false;
+      }
+      const candidate = remaining.get(trackId);
+      if (!candidate || (!input.rules.allowTrackReuse && used.has(trackId))) return false;
 
-function normalizeOpenAIPlan(
-  raw: Record<string, unknown>,
-  input: PlannerInput,
-): OpenAISelectionPlan {
-  const segmentPlans = Array.isArray(raw.segmentPlans)
-    ? raw.segmentPlans.flatMap((segmentPlan) =>
-        normalizeSegmentPlan(segmentPlan, input),
-      )
-    : [];
-
-  return {
-    mixTitle: normalizeText(raw.mixTitle, `${input.runningPlan.title} Run Tempo mix`),
-    segmentPlans,
-  };
-}
-
-function normalizeSegmentPlan(
-  raw: unknown,
-  input: PlannerInput,
-): SegmentPlan[] {
-  if (!isRecord(raw)) {
-    return [];
-  }
-
-  const segmentId = normalizeText(raw.segmentId, "");
-
-  if (segmentId.length === 0) {
-    return [];
-  }
-
-  const rankedTrackSelections = Array.isArray(raw.rankedTrackSelections)
-    ? raw.rankedTrackSelections.flatMap((selection) =>
-        normalizeSelection(selection, segmentId, input),
-      )
-    : [];
-
-  return [
-    {
-      segmentId,
-      rankedTrackSelections,
-    },
-  ];
-}
-
-function normalizeSelection(
-  raw: unknown,
-  segmentId: string,
-  input: PlannerInput,
-): TrackSelection[] {
-  if (!isRecord(raw)) {
-    return [];
-  }
-
-  const trackId = normalizeText(raw.trackId, "");
-
-  if (trackId.length === 0) {
-    return [];
-  }
-
-  const matchingCandidate = findCandidate(input, segmentId, trackId);
-  const parsedInterpretation = BpmInterpretationSchema.safeParse(
-    raw.selectedBpmInterpretation,
-  );
-  const selectedBpmInterpretation =
-    matchingCandidate?.interpretation ??
-    (parsedInterpretation.success ? parsedInterpretation.data : "1:1");
-
-  return [
-    {
-      trackId,
-      selectedBpmInterpretation,
-      metronomePreference: normalizeMetronomePreference(raw.metronomePreference),
-      reason: normalizeText(
-        raw.reason,
-        matchingCandidate
-          ? getCandidateReason(matchingCandidate)
-          : "Selected by the OpenAI planner.",
-      ),
-    },
-  ];
-}
-
-function repairPlanAgainstInput(
-  plan: OpenAISelectionPlan,
-  input: PlannerInput,
-): OpenAISelectionPlan {
-  const rawPlansBySegmentId = new Map<string, SegmentPlan>();
-
-  for (const segmentPlan of plan.segmentPlans) {
-    if (!rawPlansBySegmentId.has(segmentPlan.segmentId)) {
-      rawPlansBySegmentId.set(segmentPlan.segmentId, segmentPlan);
-    }
-  }
-
-  const usedTrackIds = new Set<string>();
-  const segmentPlans = input.runningPlan.segments.map((segment) => {
-    const rawPlan = rawPlansBySegmentId.get(segment.segmentId);
-    const repairedSelections = repairSelectionsForSegment({
-      segment,
-      rawSelections: rawPlan?.rankedTrackSelections ?? [],
-      input,
-      usedTrackIds,
-    });
+      rankedTrackSelections.push({
+        trackId,
+        reason: getCandidateReason(candidate),
+        selectedBpmInterpretation: candidate.interpretation,
+        metronomePreference: getDefaultMetronomePreference(segment),
+      });
+      remaining.delete(trackId);
+      used.add(trackId);
+      return true;
+    };
 
     return {
-      segmentId: segment.segmentId,
-      rankedTrackSelections: repairedSelections,
+      plan: { segmentId: segment.segmentId, rankedTrackSelections },
+      ranked: rankings.get(segment.segmentId) ?? [],
+      candidates,
+      add,
     };
   });
 
-  return {
-    mixTitle: plan.mixTitle,
-    segmentPlans,
-  };
-}
-
-function repairSelectionsForSegment({
-  segment,
-  rawSelections,
-  input,
-  usedTrackIds,
-}: {
-  segment: RunSegment;
-  rawSelections: TrackSelection[];
-  input: PlannerInput;
-  usedTrackIds: Set<string>;
-}): TrackSelection[] {
-  const maxSelections = input.rules.maxTracksPerSegment;
-  const candidatePool = getTopCandidates(input, segment.segmentId);
-  const candidatesByTrackId = new Map(
-    candidatePool.map((candidate) => [candidate.trackId, candidate]),
-  );
-  const selectedTrackIdsInSegment = new Set<string>();
-  const selections: TrackSelection[] = [];
-
-  for (const selection of rawSelections) {
-    const candidate = candidatesByTrackId.get(selection.trackId);
-
-    if (!candidate) {
-      continue;
-    }
-
-    if (selectedTrackIdsInSegment.has(candidate.trackId)) {
-      continue;
-    }
-
-    if (!input.rules.allowTrackReuse && usedTrackIds.has(candidate.trackId)) {
-      continue;
-    }
-
-    selections.push({
-      ...selection,
-      trackId: candidate.trackId,
-      selectedBpmInterpretation: candidate.interpretation,
-      metronomePreference: {
-        ...getDefaultMetronomePreference(segment),
-        ...selection.metronomePreference,
-      },
-      reason: normalizeText(selection.reason, getCandidateReason(candidate)),
-    });
-    selectedTrackIdsInSegment.add(candidate.trackId);
-    usedTrackIds.add(candidate.trackId);
-
-    if (selections.length >= maxSelections) {
-      return selections;
+  // Reserve one choice for each segment before a long ranking or local fill
+  // in an earlier segment consumes all available tracks when reuse is off.
+  let hasAISelection = false;
+  for (const { ranked, add } of segments) {
+    if (ranked.some(add)) hasAISelection = true;
+  }
+  if (!hasAISelection) {
+    throw new PlannerOutputValidationError("OpenAI returned no usable track selections.");
+  }
+  for (const { plan, candidates, add } of segments) {
+    if (!plan.rankedTrackSelections.length && !candidates.some((item) => add(item.trackId))) {
+      throw new PlannerOutputValidationError("OpenAI ranking left a segment without tracks.");
     }
   }
-
-  for (const candidate of candidatePool) {
-    if (selectedTrackIdsInSegment.has(candidate.trackId)) {
-      continue;
-    }
-
-    if (!input.rules.allowTrackReuse && usedTrackIds.has(candidate.trackId)) {
-      continue;
-    }
-
-    selections.push({
-      trackId: candidate.trackId,
-      selectedBpmInterpretation: candidate.interpretation,
-      metronomePreference: getDefaultMetronomePreference(segment),
-      reason: getCandidateReason(candidate),
-    });
-    selectedTrackIdsInSegment.add(candidate.trackId);
-    usedTrackIds.add(candidate.trackId);
-
-    if (selections.length >= maxSelections) {
-      break;
-    }
+  for (const { ranked, add } of segments) {
+    for (const id of ranked) add(id);
+  }
+  for (const { candidates, add } of segments) {
+    for (const item of candidates) add(item.trackId);
   }
 
-  return selections;
-}
+  const parsed = OpenAISelectionPlanSchema.safeParse({
+    mixTitle: `${input.runningPlan.title} RunTempo mix`,
+    segmentPlans: segments.map(({ plan }) => plan),
+  });
 
-function normalizeMetronomePreference(raw: unknown): TrackSelection["metronomePreference"] {
-  if (!isRecord(raw)) {
-    return {
-      clickStyle: REQUIRED_CLICK_STYLE,
-      clickVolume: 0.32,
-      accentEvery: REQUIRED_ACCENT_EVERY,
-    };
+  if (!parsed.success) {
+    throw new PlannerOutputValidationError("OpenAI ranking failed validation.");
   }
-
-  const clickVolume =
-    typeof raw.clickVolume === "number" && Number.isFinite(raw.clickVolume)
-      ? clamp(raw.clickVolume, MIN_REQUIRED_CLICK_VOLUME, 1)
-      : 0.32;
-
-  return {
-    clickStyle: REQUIRED_CLICK_STYLE,
-    clickVolume,
-    accentEvery: REQUIRED_ACCENT_EVERY,
-  };
+  return parsed.data;
 }
 
 function getDefaultMetronomePreference(
@@ -301,28 +148,6 @@ function getSegmentClickVolume(segment: RunSegment): number {
   return 0.32;
 }
 
-function getTopCandidates(
-  input: PlannerInput,
-  segmentId: string,
-): CandidateScore[] {
-  return (
-    input.topCandidatesBySegment.find((group) => group.segmentId === segmentId)
-      ?.topCandidates ?? []
-  ).sort((a, b) => b.totalScore - a.totalScore);
-}
-
-function findCandidate(
-  input: PlannerInput,
-  segmentId: string,
-  trackId: string,
-): CandidateScore | null {
-  return (
-    getTopCandidates(input, segmentId).find(
-      (candidate) => candidate.trackId === trackId,
-    ) ?? null
-  );
-}
-
 function getCandidateReason(candidate: CandidateScore): string {
   return [
     `total ${formatScore(candidate.totalScore)}`,
@@ -336,19 +161,6 @@ function getCandidateReason(candidate: CandidateScore): string {
 
 function formatScore(value: number): string {
   return Math.round(value).toString();
-}
-
-function normalizeText(value: unknown, fallback: string): string {
-  if (typeof value !== "string") {
-    return fallback;
-  }
-
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed.slice(0, 500) : fallback;
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

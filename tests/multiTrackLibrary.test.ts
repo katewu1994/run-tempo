@@ -1,3 +1,5 @@
+import { renderExecutableMixPlan } from "../src/audio/renderExecutableMixPlan";
+
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -12,6 +14,8 @@ import { addMetronomeGrid } from "../src/audio/createClickSamples";
 import {
   buildRunningPlanFromSettings,
   DEFAULT_RUNNING_PLAN_SETTINGS,
+  getRequestedDurationMinutes,
+  MAX_MULTI_TRACK_DURATION_MIN,
 } from "../src/domain/runningPlanBuilder";
 import type {
   OpenAISelectionPlan,
@@ -21,10 +25,11 @@ import type {
 import { buildExecutableMixPlan } from "../src/planning/buildExecutableMixPlan";
 import { scoreTrackForSegment } from "../src/planning/scoreCandidates";
 import { getTopCandidatesBySegment } from "../src/planning/scoreCandidates";
+import { createPlanningBpmCandidates, getTrackTempo, setManualTrackBpm } from "../src/planning/trackTempo";
 import { analyzeLibraryCoverage } from "../src/planning/analyzeLibraryCoverage";
 import { createMixPlanVariants } from "../src/planning/createMixPlanVariants";
 import {
-  moveSelection,
+  moveSelection, summarizePlayback,
 } from "../src/planning/editSelectionPlan";
 import {
   createMultiTrackDefaultName,
@@ -275,6 +280,27 @@ test("progressive cadence is discretized into selectable fixed steps", () => {
       Math.abs(progressiveSteps[index].targetCadence - progressiveSteps[index - 1].targetCadence) <= 5,
     );
   }
+});
+
+test("workout overflow is detected before renderer truncation", () => {
+  const defaults = DEFAULT_RUNNING_PLAN_SETTINGS;
+  const intervals = {
+    ...defaults,
+    mode: "interval" as const,
+    interval: { ...defaults.interval, repeats: 13 },
+  };
+  assert.equal(getRequestedDurationMinutes(intervals), 62);
+  assert.equal(buildRunningPlanFromSettings(intervals).totalDurationSec, 3600);
+  assert.equal(getRequestedDurationMinutes({
+    ...defaults,
+    mode: "constant",
+    constant: { ...defaults.constant, durationMin: 60 },
+  }), MAX_MULTI_TRACK_DURATION_MIN);
+  assert.equal(getRequestedDurationMinutes({
+    ...defaults,
+    mode: "custom",
+    custom: { parts: defaults.custom.parts.map((part) => ({ ...part, durationMin: 20.5 })) },
+  }), 61.5);
 });
 
 test("custom plan preserves part order, duration, type, and BPM", () => {
@@ -573,3 +599,156 @@ function createPlanWithTrackIds(trackIds: string[]): OpenAISelectionPlan {
     ],
   };
 }
+
+test("exactly 5% adjustment is allowed in both directions", () => {
+  const track = createTrack("standardized", 180);
+  for (const targetCadence of [171, 189]) {
+    const segment = { ...runningPlan.segments[0], targetCadence };
+    assert.ok(scoreTrackForSegment(track, segment));
+    const plan = buildExecutableMixPlan({
+      runningPlan: { ...runningPlan, segments: [segment] },
+      tracks: [track], selectionPlan: createSelectionPlan(track.trackId), crossfadeSec: 0, allowLoop: true,
+    });
+    assert.equal(plan.blocks.at(-1)?.mixEndSec, 120);
+  }
+});
+
+test("crossfades share one click phase even with conflicting onset estimates", async () => {
+  const track = { ...createTrack("raw", 180), durationSec: 7.17 };
+  const plan = buildExecutableMixPlan({
+    runningPlan: { ...runningPlan, totalDurationSec: 12, segments: [{ ...runningPlan.segments[0], endSec: 12 }] },
+    tracks: [track], selectionPlan: createSelectionPlan(track.trackId), crossfadeSec: 2, allowLoop: true,
+  });
+  plan.blocks[0].metronome.offsetMs = 50;
+  plan.blocks[1].metronome.offsetMs = -130;
+  const sampleRate = 12000;
+  const createBuffer = (numberOfChannels: number, length: number) => {
+    const samples = new Float32Array(length);
+    return { length, sampleRate, duration: length / sampleRate, numberOfChannels,
+      getChannelData: () => samples } as unknown as AudioBuffer;
+  };
+  const source = createBuffer(1, track.durationSec * sampleRate);
+  const args = {
+    plan, trackAudioMap: { [track.trackId]: source },
+    audioContext: { sampleRate, createBuffer } as unknown as BaseAudioContext,
+    options: { masterGain: 1, normalizeSourceLoudness: false },
+  };
+  const full = (await renderExecutableMixPlan(args)).getChannelData(0);
+  const grid = new Float32Array(full.length);
+  addMetronomeGrid({ outputChannels: [grid], sampleRate, startSec: 0.05, endSec: 12,
+    targetCadence: 180, clickStyle: "sharp_beep", accentEvery: 4, clickVolume: 0.36, gain: 1 });
+  assert.ok(full.every((value, i) => Math.abs(value - grid[i]) < 1e-6));
+
+  source.getChannelData(0).forEach((_, i, samples) => { samples[i] = 0.1 * Math.sin(i); });
+  const rendered = await renderExecutableMixPlan(args);
+  const excerpt = await renderExecutableMixPlan({ ...args, excerpt: { startSec: 5.06, durationSec: 4 } });
+  const firstFrame = Math.round(5.06 * sampleRate);
+  assert.deepEqual(excerpt.getChannelData(0), rendered.getChannelData(0).slice(firstFrame, firstFrame + excerpt.length));
+  await assert.rejects(renderExecutableMixPlan({ ...args, trackAudioMap: {} }), /decoded/);
+});
+
+test("a shorter high-ranked track uses another eligible song before looping", () => {
+  const durations = [10, 180, 180];
+  const tracks = durations.map((durationSec, i) => ({ ...createTrack("raw", 180), trackId: String(i), durationSec }));
+  const candidateGroups = getTopCandidatesBySegment(tracks, runningPlan, 10);
+  const variants = createMixPlanVariants({
+    runningPlan, tracks, candidateGroups,
+    rules: { minRepeatGapTracks: 3, preferFolderVariety: false, maxTracksPerSegment: 10 },
+    preferredSelectionPlan: createPlanWithTrackIds(["0", "1", "2"]),
+  });
+  for (const variant of variants) {
+    const schedule = buildExecutableMixPlan({
+      tracks, runningPlan, selectionPlan: variant.selectionPlan, allowLoop: true, crossfadeSec: 6,
+    });
+    assert.deepEqual(schedule.blocks.map((block) => block.trackId), ["0", "1"]);
+    assert.equal(variant.summary.uniqueTrackCount, 2);
+    assert.equal(variant.summary.repeatCount, 0);
+  }
+});
+
+test("repeat protection uses the actual last song after looping a short library", () => {
+  const plan: RunningPlan = {
+    ...runningPlan, totalDurationSec: 54,
+    segments: [
+      { ...runningPlan.segments[0], segmentId: "first", startSec: 0, endSec: 43 },
+      { ...runningPlan.segments[0], segmentId: "second", startSec: 43, endSec: 54 },
+    ],
+  };
+  const tracks = ["a", "b"].map((trackId) => ({ ...createTrack("raw", 180), trackId, durationSec: 20 }));
+  const candidateGroups = getTopCandidatesBySegment(tracks, plan, 10);
+  for (const variant of createMixPlanVariants({
+    tracks, runningPlan: plan, candidateGroups,
+    rules: { minRepeatGapTracks: 3, preferFolderVariety: false, maxTracksPerSegment: 10 },
+  })) {
+    const schedule = buildExecutableMixPlan({
+      runningPlan: plan, tracks, selectionPlan: variant.selectionPlan, allowLoop: true, crossfadeSec: 6,
+    });
+    assert.deepEqual(schedule.blocks.map((block) => block.trackId), ["a", "b", "a", "b"]);
+    assert.equal(variant.summary.selectionCount, 4);
+    assert.equal(variant.summary.repeatCount, 2);
+  }
+});
+
+test("reordering a long song first counts only the songs that actually play", () => {
+  const tracks = [10, 180].map((durationSec, i) => ({ ...createTrack("raw", 180), trackId: String(i), durationSec }));
+  const plan = moveSelection(createPlanWithTrackIds(["0", "1"]), "steady", 1, 0);
+  const schedule = buildExecutableMixPlan({
+    runningPlan, tracks, selectionPlan: plan, allowLoop: true, crossfadeSec: 6,
+  });
+  const summary = summarizePlayback(schedule.blocks, getTopCandidatesBySegment(tracks, runningPlan, 10));
+  assert.equal(summary.selectionCount, 1);
+  assert.equal(summary.uniqueTrackCount, 1);
+  assert.equal(summary.repeatCount, 0);
+});
+
+test("manual tempo recovers missing analysis and preserves embedded cadence and detector readings", () => {
+  const missing: TrackFeature = { ...createTrack("raw", 180), detectedBpm: null, bpmCandidates: [] };
+  const missingReport = analyzeLibraryCoverage({
+    runningPlan, tracks: [missing], candidateGroups: getTopCandidatesBySegment([missing], runningPlan, 10),
+  });
+  assert.equal(missingReport.missingRawBpmCount, 1);
+  assert.equal(missingReport.hasClickLockedTracks, false);
+  const fixed = setManualTrackBpm(missing, 90);
+  assert.equal(fixed.detectedBpm, null);
+  assert.equal(fixed.manualBpm, 90);
+  assert.equal(scoreTrackForSegment(fixed, runningPlan.segments[0])?.bestCandidateBpm, 180);
+  assert.deepEqual(setManualTrackBpm(fixed, null).bpmCandidates, []);
+  const embedded = createTrack("standardized", 180);
+  assert.equal(setManualTrackBpm(embedded, 100), embedded);
+  assert.equal(setManualTrackBpm(missing, 0), missing);
+  const measured = createTrack("raw", 171);
+  const restored = setManualTrackBpm(setManualTrackBpm(measured, 95), null);
+  assert.equal(restored.bpmCandidates.find((candidate) => candidate.interpretation === "1:1")?.bpm, 171);
+});
+
+test("a 180 BPM raw source can run at 90 or 120 steps per minute without slowing the music", () => {
+  const track = setManualTrackBpm(createTrack("raw", 180), 180);
+  for (const [cadence, interpretation] of [[90, "1:2"], [120, "2:3"]] as const) {
+    const segment = { ...runningPlan.segments[0], targetCadence: cadence };
+    const candidate = scoreTrackForSegment(track, segment);
+    assert.equal(candidate?.interpretation, interpretation);
+    const selection = createSelectionPlan(track.trackId);
+    selection.segmentPlans[0].rankedTrackSelections[0].selectedBpmInterpretation = interpretation;
+    const plan = buildExecutableMixPlan({
+      runningPlan: { ...runningPlan, segments: [segment] }, tracks: [track],
+      crossfadeSec: 6, selectionPlan: selection, allowLoop: true,
+    });
+    assert.equal(plan.blocks[0].stretchDecision, "no_stretch");
+    assert.equal(plan.blocks[0].stretchRatio, 1);
+    assert.equal(getTrackTempo(track), 180, "phase analysis retains the actual source pulse");
+  }
+});
+
+test("filename fallback covers both boundaries and remains editable independently of the click", () => {
+  for (const cadence of [40, 40.1, 239.9, 240]) {
+    const filenameBpm = parseStandardizedTrackCadence(`Track_${cadence}bpm.wav`);
+    const track: TrackFeature = { ...createTrack("raw", cadence), detectedBpm: null, filenameBpm,
+      bpmCandidates: createPlanningBpmCandidates(filenameBpm) };
+    assert.equal(getTrackTempo(track), cadence);
+    assert.equal(track.bpmCandidates.find((item) => item.interpretation === "1:1")?.bpm, cadence);
+    assert.equal(getTrackTempo(setManualTrackBpm(setManualTrackBpm(track, 147), null)), cadence);
+    assert.equal(getTrackTempo({ ...track, detectedBpm: 155 }), 155);
+  }
+  assert.equal(parseStandardizedTrackCadence("song_39.9bpm.wav"), null);
+  assert.equal(parseStandardizedTrackCadence("song_240.1bpm.wav"), null);
+});

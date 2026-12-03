@@ -1,8 +1,8 @@
+import { getTrackTempo } from "./trackTempo";
 import type {
   CandidateScore,
   OpenAISelectionPlan,
   RunningPlan,
-  RunSegment,
   TrackFeature,
 } from "../domain/mixTypes";
 
@@ -23,219 +23,119 @@ export type PlannerInput = {
   };
 };
 
-export interface MixPlannerClient {
-  createSelectionPlan(input: PlannerInput): Promise<OpenAISelectionPlan>;
-}
-
-export type PlannerMode = "mock" | "openai";
-export type PlannerApiStatus = {
-  status: "connected" | "unavailable";
-  model: string | null;
-};
-
-const DEFAULT_DEV_PLANNER_API_BASE_URL = "http://localhost:8080";
-const configuredPlannerApiBaseUrl =
-  import.meta.env.VITE_PLANNER_API_BASE_URL?.trim() ?? "";
-
+// Same-origin in production and through Vite's /api proxy during development.
 export const PLANNER_API_BASE_URL =
-  configuredPlannerApiBaseUrl ||
-  (import.meta.env.DEV ? DEFAULT_DEV_PLANNER_API_BASE_URL : "");
+  import.meta.env?.VITE_PLANNER_API_BASE_URL?.trim() ?? "";
 
-export const DEFAULT_PLANNER_MODE: PlannerMode = "openai";
-
-export async function getPlannerApiStatus(
-  baseUrl: string,
-  signal?: AbortSignal,
-): Promise<PlannerApiStatus> {
-  try {
-    const response = await fetch(
-      buildPlannerUrl(baseUrl, "/api/openai/status"),
-      {
-        method: "GET",
-        headers: {
-          Accept: "application/json",
-        },
-        signal,
-      },
-    );
-
-    if (!response.ok) {
-      return { status: "unavailable", model: null };
-    }
-
-    const body = (await response.json()) as unknown;
-
-    if (!isPlannerApiStatus(body)) {
-      return { status: "unavailable", model: null };
-    }
-
-    return body;
-  } catch {
-    return { status: "unavailable", model: null };
-  }
+// Only candidates can be ranked. Local IDs can contain filenames, so use
+// request-scoped aliases in both the feature list and the score matrix.
+function prepareRequest(input: PlannerInput) {
+  const aliases = new Map<string, string>();
+  const localIds = new Map<string, string>();
+  const topCandidatesBySegment = input.topCandidatesBySegment.map((group) => ({
+    segmentId: group.segmentId,
+    topCandidates: group.topCandidates.map((candidate) => {
+      const trackId = aliases.get(candidate.trackId) ?? `track-${aliases.size + 1}`;
+      aliases.set(candidate.trackId, trackId);
+      localIds.set(trackId, candidate.trackId);
+      return { ...candidate, trackId };
+    }),
+  }));
+  const tracks = input.tracks.flatMap((track) => {
+    const trackId = aliases.get(track.trackId);
+    if (!trackId) return [];
+    // Explicit allowlist keeps paths, import keys and future local-only fields off the wire.
+    return [{
+      trackId,
+      fileName: trackId,
+      sourceKind: track.sourceKind,
+      embeddedCadenceBpm: track.embeddedCadenceBpm,
+      durationSec: track.durationSec,
+      detectedBpm: getTrackTempo(track),
+      bpmCandidates: track.bpmCandidates,
+      beatConfidence: track.beatConfidence,
+      tempoStability: track.tempoStability,
+      rawEnergyFeatures: null,
+      normalizedEnergyScore: track.normalizedEnergyScore,
+      musicalKey: track.musicalKey,
+      mood: track.mood,
+      energyStructure: track.energyStructure,
+    }];
+  });
+  const payload = {
+    runningPlan: input.runningPlan,
+    tracks,
+    topCandidatesBySegment,
+    rules: { ...input.rules, preferFolderVariety: false },
+  };
+  return { payload, localIds };
 }
 
-export class MockMixPlannerClient implements MixPlannerClient {
-  async createSelectionPlan(input: PlannerInput): Promise<OpenAISelectionPlan> {
-    const usedTrackIds = new Set<string>();
-    const segmentPlans = input.runningPlan.segments.map((segment) => {
-      const topCandidates =
-        input.topCandidatesBySegment.find(
-          (group) => group.segmentId === segment.segmentId,
-        )?.topCandidates ?? [];
-      const selections: OpenAISelectionPlan["segmentPlans"][number]["rankedTrackSelections"] =
-        [];
+function restorePlan(
+  result: OpenAISelectionPlan,
+  { payload, localIds }: ReturnType<typeof prepareRequest>,
+): OpenAISelectionPlan {
+  const invalid = new Error("The planner returned an invalid ranking.");
+  if (
+    !result?.mixTitle?.trim() ||
+    !Array.isArray(result.segmentPlans) ||
+    result.segmentPlans.length !== payload.topCandidatesBySegment.length
+  ) throw invalid;
 
-      for (const candidate of topCandidates) {
-        if (
-          !input.rules.allowTrackReuse &&
-          usedTrackIds.has(candidate.trackId)
-        ) {
-          continue;
-        }
-
-        selections.push({
-          trackId: candidate.trackId,
-          selectedBpmInterpretation: candidate.interpretation,
-          metronomePreference: {
-            clickStyle: "sharp_beep",
-            clickVolume: getSegmentClickVolume(segment),
-            accentEvery: 4,
-          },
-          reason: getCandidateReason(candidate),
-        });
-        usedTrackIds.add(candidate.trackId);
-
-        if (selections.length >= input.rules.maxTracksPerSegment) {
-          break;
-        }
-      }
-
-      return {
-        segmentId: segment.segmentId,
-        rankedTrackSelections: selections,
-      };
+  const segmentPlans = payload.topCandidatesBySegment.map(({ segmentId, topCandidates }) => {
+    const ranked = result.segmentPlans.find((plan) => plan.segmentId === segmentId)
+      ?.rankedTrackSelections;
+    if (!Array.isArray(ranked) || !ranked.length || ranked.length > payload.rules.maxTracksPerSegment) {
+      throw invalid;
+    }
+    const seen = new Set<string>();
+    const rankedTrackSelections = ranked.map((selection) => {
+      const trackId = localIds.get(selection.trackId);
+      const candidate = topCandidates.find((item) => item.trackId === selection.trackId);
+      if (
+        !trackId || seen.has(trackId) || !candidate ||
+        selection.selectedBpmInterpretation !== candidate.interpretation
+      ) throw invalid;
+      seen.add(trackId);
+      return { ...selection, trackId };
     });
-
-    return {
-      mixTitle: `${input.runningPlan.title} mock mix`,
-      segmentPlans,
-    };
-  }
+    return { segmentId, rankedTrackSelections };
+  });
+  return { mixTitle: result.mixTitle, segmentPlans };
 }
 
-export class HttpMixPlannerClient implements MixPlannerClient {
+export class HttpMixPlannerClient {
   constructor(
     private readonly baseUrl: string,
-    private readonly timeoutMs = 30000,
+    private readonly timeoutMs = 70_000,
   ) {}
 
-  async createSelectionPlan(input: PlannerInput): Promise<OpenAISelectionPlan> {
+  async createSelectionPlan(input: PlannerInput, signal?: AbortSignal): Promise<OpenAISelectionPlan> {
+    if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+    const request = prepareRequest(input);
     const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), this.timeoutMs);
-
-    let response: Response;
+    const abort = () => controller.abort();
+    const timeout = setTimeout(abort, this.timeoutMs);
+    signal?.addEventListener("abort", abort, { once: true });
 
     try {
-      response = await fetch(
-        buildPlannerUrl(this.baseUrl, "/api/openai/mix-plan"),
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(input),
-          signal: controller.signal,
-        },
-      );
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") {
-        throw new Error(
-          `OpenAI planner timed out after ${Math.round(this.timeoutMs / 1000)} seconds.`,
-        );
-      }
-
-      throw new Error(
-        error instanceof Error
-          ? `OpenAI planner request failed: ${error.message}`
-          : "OpenAI planner request failed.",
-      );
+      const response = await fetch(buildPlannerUrl(this.baseUrl, "/api/openai/mix-plan"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request.payload),
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(`AI planner returned HTTP ${response.status}.`);
+      const result: OpenAISelectionPlan = await response.json();
+      return restorePlan(result, request);
     } finally {
-      window.clearTimeout(timeout);
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
     }
-
-    if (!response.ok) {
-      throw new Error(await formatPlannerHttpError(response));
-    }
-
-    return response.json() as Promise<OpenAISelectionPlan>;
   }
 }
 
 function buildPlannerUrl(baseUrl: string, path: string): string {
   const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, "");
   return normalizedBaseUrl ? `${normalizedBaseUrl}${path}` : path;
-}
-
-function isPlannerApiStatus(value: unknown): value is PlannerApiStatus {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "status" in value &&
-    (value.status === "connected" || value.status === "unavailable") &&
-    "model" in value &&
-    (typeof value.model === "string" || value.model === null)
-  );
-}
-
-async function formatPlannerHttpError(response: Response): Promise<string> {
-  const fallback = `OpenAI planner request failed: ${response.status} ${response.statusText}`;
-
-  try {
-    const body = (await response.json()) as unknown;
-
-    if (
-      typeof body === "object" &&
-      body !== null &&
-      "error" in body &&
-      typeof body.error === "string"
-    ) {
-      return `${fallback}: ${body.error}`;
-    }
-  } catch {
-    // The response may not be JSON.
-  }
-
-  return fallback;
-}
-
-function getSegmentClickVolume(segment: RunSegment): number {
-  if (
-    segment.name === "warmup" ||
-    segment.name === "recovery" ||
-    segment.name === "cooldown"
-  ) {
-    return 0.25;
-  }
-
-  if (segment.name === "tempo" || segment.name === "finish") {
-    return 0.38;
-  }
-
-  return 0.32;
-}
-
-function getCandidateReason(candidate: CandidateScore): string {
-  return [
-    `total ${formatScore(candidate.totalScore)}`,
-    `BPM fit ${formatScore(candidate.cadenceFitScore)} at ${candidate.bestCandidateBpm.toFixed(1)} BPM`,
-    `energy fit ${formatScore(candidate.energyFitScore)}`,
-    `structure fit ${formatScore(candidate.structureFitScore)}`,
-    `mood fit ${formatScore(candidate.moodFitScore)}`,
-    `stretch ${candidate.requiredStretchPercent.toFixed(1)}%`,
-  ].join("; ");
-}
-
-function formatScore(value: number): string {
-  return Math.round(value).toString();
 }

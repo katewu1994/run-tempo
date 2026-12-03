@@ -5,12 +5,10 @@ export async function decodeAudioFile(
   audioContext: AudioContext,
 ): Promise<LoadedAudio> {
   const arrayBuffer = await file.arrayBuffer();
-  const decodeBuffer = arrayBuffer.slice(0);
-  const audioBuffer = await decodeAudioData(audioContext, decodeBuffer);
+  const audioBuffer = await decodeAudioData(audioContext, arrayBuffer);
 
   return {
     fileName: file.name,
-    arrayBuffer,
     audioBuffer,
     durationSec: audioBuffer.duration,
     sampleRate: audioBuffer.sampleRate,

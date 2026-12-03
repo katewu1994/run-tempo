@@ -1,8 +1,13 @@
+import { useId, useState } from "react";
 import { Gauge, Plus, Repeat2, Route, SlidersHorizontal, Trash2 } from "lucide-react";
 import type { LibraryCoverageReport, RunningPlan, RunSegmentName } from "../domain/mixTypes";
 import {
+  MAX_CUSTOM_PLAN_PARTS,
+  MAX_MULTI_TRACK_DURATION_MIN,
   MAX_RUNNING_BPM,
   MIN_RUNNING_BPM,
+  MAX_FIXED_CADENCE,
+  MIN_FIXED_CADENCE,
   type RunningPlanMode,
   type RunningPlanSettings,
 } from "../domain/runningPlanBuilder";
@@ -16,6 +21,8 @@ import { LibraryCoveragePanel } from "./LibraryCoveragePanel";
 
 type RunningPlanSelectorProps = {
   plan: RunningPlan;
+  durationError: string | null;
+  onSubmit: () => void;
   settings: RunningPlanSettings;
   copy: MultiTrackCopy["runningPlan"];
   coverageReport?: LibraryCoverageReport | null;
@@ -25,11 +32,13 @@ type RunningPlanSelectorProps = {
 
 const MODES: RunningPlanMode[] = ["constant", "interval", "custom"];
 const CUSTOM_SEGMENT_TYPES: RunSegmentName[] = [
-  "warmup", "steady", "tempo", "recovery", "finish", "cooldown",
+  "warmup", "steady", "tempo", "recovery", "finish", "cooldown", "custom",
 ];
 
 export function RunningPlanSelector({
   plan,
+  durationError,
+  onSubmit,
   settings,
   copy,
   coverageReport,
@@ -37,7 +46,7 @@ export function RunningPlanSelector({
   onChange,
 }: RunningPlanSelectorProps) {
   const updateMode = (mode: RunningPlanMode) => {
-    onChange({ ...settings, mode });
+    if (settings.mode !== mode) onChange({ ...settings, mode });
   };
 
   const updateConstant = (
@@ -81,6 +90,7 @@ export function RunningPlanSelector({
   };
 
   const addCustomPart = () => {
+    if (settings.custom.parts.length >= MAX_CUSTOM_PLAN_PARTS) return;
     const previous = settings.custom.parts[settings.custom.parts.length - 1];
     onChange({
       ...settings,
@@ -107,7 +117,15 @@ export function RunningPlanSelector({
   };
 
   return (
-    <section className="panel planner-panel running-plan-builder" aria-labelledby="plan-title">
+    <form
+      id="running-plan-settings"
+      className="panel planner-panel running-plan-builder"
+      aria-labelledby="plan-title"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSubmit();
+      }}
+    >
       <div className="panel-heading">
         <div>
           <span className="eyebrow">{copy.eyebrow}</span>
@@ -118,14 +136,13 @@ export function RunningPlanSelector({
 
       <div className="plan-mode-group">
         <span className="plan-section-label">{copy.modeLabel}</span>
-        <div className="plan-mode-options" role="list">
+        <div className="plan-mode-options" role="group" aria-label={copy.modeLabel}>
           {MODES.map((mode) => {
             const Icon = getModeIcon(mode);
 
             return (
               <button
                 type="button"
-                role="listitem"
                 key={mode}
                 data-plan-mode={mode}
                 className={`plan-mode-option ${settings.mode === mode ? "active" : ""}`}
@@ -150,14 +167,14 @@ export function RunningPlanSelector({
             <strong>{copy.modes[settings.mode]}</strong>
           </div>
         </div>
-        <div className="plan-fields">
+        <div key={settings.mode} className="plan-fields">
           {settings.mode === "constant" ? (
             <>
               <NumberField
                 label={copy.fields.duration}
                 value={settings.constant.durationMin}
                 min={1}
-                max={240}
+                max={MAX_MULTI_TRACK_DURATION_MIN}
                 step={1}
                 suffix={copy.units.minutes}
                 onChange={(value) => updateConstant("durationMin", value)}
@@ -165,8 +182,8 @@ export function RunningPlanSelector({
               <NumberField
                 label={copy.fields.bpm}
                 value={settings.constant.bpm}
-                min={MIN_RUNNING_BPM}
-                max={MAX_RUNNING_BPM}
+                min={MIN_FIXED_CADENCE}
+                max={MAX_FIXED_CADENCE}
                 step={1}
                 suffix={copy.units.bpm}
                 onChange={(value) => updateConstant("bpm", value)}
@@ -198,7 +215,7 @@ export function RunningPlanSelector({
                 label={copy.fields.fastDuration}
                 value={settings.interval.fastMin}
                 min={0.5}
-                max={60}
+                max={MAX_MULTI_TRACK_DURATION_MIN}
                 step={0.5}
                 suffix={copy.units.minutes}
                 onChange={(value) => updateInterval("fastMin", value)}
@@ -207,7 +224,7 @@ export function RunningPlanSelector({
                 label={copy.fields.slowDuration}
                 value={settings.interval.slowMin}
                 min={0.5}
-                max={60}
+                max={MAX_MULTI_TRACK_DURATION_MIN}
                 step={0.5}
                 suffix={copy.units.minutes}
                 onChange={(value) => updateInterval("slowMin", value)}
@@ -225,7 +242,7 @@ export function RunningPlanSelector({
                 label={copy.fields.warmup}
                 value={settings.interval.warmupMin}
                 min={0}
-                max={60}
+                max={MAX_MULTI_TRACK_DURATION_MIN}
                 step={0.5}
                 suffix={copy.units.minutes}
                 onChange={(value) => updateInterval("warmupMin", value)}
@@ -234,7 +251,7 @@ export function RunningPlanSelector({
                 label={copy.fields.cooldown}
                 value={settings.interval.cooldownMin}
                 min={0}
-                max={60}
+                max={MAX_MULTI_TRACK_DURATION_MIN}
                 step={0.5}
                 suffix={copy.units.minutes}
                 onChange={(value) => updateInterval("cooldownMin", value)}
@@ -268,7 +285,7 @@ export function RunningPlanSelector({
                     label={copy.fields.partDuration}
                     value={part.durationMin}
                     min={0.5}
-                    max={60}
+                    max={MAX_MULTI_TRACK_DURATION_MIN}
                     step={0.5}
                     suffix={copy.units.minutes}
                     onChange={(value) => updateCustomPart(part.partId, { durationMin: value })}
@@ -293,45 +310,56 @@ export function RunningPlanSelector({
                   </button>
                 </div>
               ))}
-              <button type="button" className="secondary-button custom-plan-add" onClick={addCustomPart}>
+              <button
+                type="button"
+                className="secondary-button custom-plan-add"
+                onClick={addCustomPart}
+                disabled={settings.custom.parts.length >= MAX_CUSTOM_PLAN_PARTS}
+              >
                 <Plus size={15} aria-hidden="true" />
-                {copy.addPart}
+                {copy.addPart} ({settings.custom.parts.length} / {MAX_CUSTOM_PLAN_PARTS})
               </button>
             </div>
           ) : null}
         </div>
       </div>
 
-      <div className="plan-preview-card">
-        <div className="plan-preview-heading">
-          <span>{copy.previewLabel}</span>
-          <strong>{formatDuration(plan.totalDurationSec)}</strong>
-        </div>
-        <div className="plan-timeline" aria-label={copy.timelineLabel}>
-          {plan.segments.map((segment) => (
-            <div
-              key={segment.segmentId}
-              className={`plan-timeline-segment ${segment.name}`}
-              style={{ flexGrow: segment.endSec - segment.startSec }}
-              title={`${getLocalizedSegmentName(
-                copy.segmentNames,
-                segment.name,
-              )}: ${formatSegmentCadence(segment)}`}
-            >
-              <span>{getLocalizedSegmentName(copy.segmentNames, segment.name)}</span>
-              <strong>{formatSegmentCadence(segment)}</strong>
+      {durationError ? (
+        <p className="error-text" role="status">{durationError}</p>
+      ) : (
+        <>
+          <p className="plan-validation-hint">{copy.invalidFields}</p>
+          <div className="plan-preview-card">
+            <div className="plan-preview-heading">
+              <span>{copy.previewLabel}</span>
+              <strong>{formatDuration(plan.totalDurationSec)}</strong>
             </div>
-          ))}
-        </div>
+            <div className="plan-timeline" aria-label={copy.timelineLabel}>
+              {plan.segments.map((segment) => (
+                <div
+                  key={segment.segmentId}
+                  className={`plan-timeline-segment ${segment.name}`}
+                  style={{ flexGrow: segment.endSec - segment.startSec }}
+                  title={`${getLocalizedSegmentName(
+                    copy.segmentNames,
+                    segment.name,
+                  )}: ${formatSegmentCadence(segment)}`}
+                >
+                  <span>{getLocalizedSegmentName(copy.segmentNames, segment.name)}</span>
+                  <strong>{formatSegmentCadence(segment)}</strong>
+                </div>
+              ))}
+            </div>
 
-        {coverageReport && coverageCopy ? (
-          <div className="plan-coverage">
-            <LibraryCoveragePanel report={coverageReport} copy={coverageCopy} />
+            {coverageReport && coverageCopy ? (
+              <div className="plan-coverage">
+                <LibraryCoveragePanel report={coverageReport} copy={coverageCopy} />
+              </div>
+            ) : null}
           </div>
-        ) : null}
-      </div>
-
-    </section>
+        </>
+      )}
+    </form>
   );
 }
 
@@ -352,36 +380,33 @@ function NumberField({
   suffix: string;
   onChange: (value: number) => void;
 }) {
+  const fieldId = useId();
+  const [error, setError] = useState("");
   return (
-    <label className="plan-field">
-      <span>{label}</span>
+    <div className="plan-field">
+      <label htmlFor={fieldId}>{label}</label>
       <div className="plan-input-wrap">
         <input
+          id={fieldId}
           type="number"
+          aria-invalid={!!error}
+          aria-describedby={error ? fieldId + "-error" : undefined}
+          onBlur={(event) => setError(event.currentTarget.validationMessage)}
+          onInvalid={(event) => setError(event.currentTarget.validationMessage)}
           min={min}
           max={max}
           step={step}
-          value={value}
+          required
+          value={Number.isFinite(value) ? value : ""}
           onChange={(event) => {
-            if (event.target.value === "") {
-              onChange(min);
-              return;
-            }
-
-            const nextValue = Number(event.target.value);
-            if (Number.isFinite(nextValue)) {
-              onChange(nextValue);
-            }
+            if (error) setError(event.currentTarget.validationMessage);
+            onChange(event.currentTarget.valueAsNumber);
           }}
-          onBlur={(event) =>
-            onChange(
-              normalizeInputValue(Number(event.currentTarget.value), min, max, step),
-            )
-          }
         />
         <small>{suffix}</small>
       </div>
-    </label>
+      {error && <small id={fieldId + "-error"} className="error-text">{error}</small>}
+    </div>
   );
 }
 
@@ -395,24 +420,4 @@ function getModeIcon(mode: RunningPlanMode) {
   }
 
   return Gauge;
-}
-
-function normalizeInputValue(
-  value: number,
-  min: number,
-  max: number,
-  step: number,
-): number {
-  if (!Number.isFinite(value)) {
-    return min;
-  }
-
-  const clamped = Math.max(min, Math.min(max, value));
-  const stepped = Math.round(clamped / step) * step;
-  return Number(stepped.toFixed(getStepDecimals(step)));
-}
-
-function getStepDecimals(step: number): number {
-  const decimalPart = step.toString().split(".")[1];
-  return decimalPart ? decimalPart.length : 0;
 }

@@ -9,16 +9,7 @@ const en = {
     previewingMix: "Previewing mix",
     readyToPreview: "Ready to preview",
     loadAudioToStart: "Load audio to start",
-    gptApi: {
-      checking: "GPT API · Checking",
-      connected: "GPT API · Connected",
-      unavailable: "GPT API · Unavailable",
-    },
-    gptApiShort: {
-      checking: "GPT …",
-      connected: "GPT ✓",
-      unavailable: "GPT !",
-    },
+    localMixing: "Local mixing",
   },
   modes: {
     ariaLabel: "Mixing mode",
@@ -50,7 +41,7 @@ const en = {
   stepHints: {
     1: {
       title: "Load your song",
-      hint: "Choose a local audio file or import an authorized track from YouTube.",
+      hint: (bpm: number) => `Choose a song to match to ${bpm} BPM.`,
     },
     2: {
       title: "Set your pace",
@@ -66,8 +57,11 @@ const en = {
     },
   },
   errors: {
-    bpmInconclusive: "BPM detection was inconclusive. Try another audio file with a clearer beat.",
+    bpmInconclusive: "Couldn’t determine the tempo. Enter the song BPM in Step 2 or choose another track.",
+    playbackFailed: "Couldn’t start playback. Check your audio output and try again.",
+    silentMix: "Output is muted. Raise the overall volume in Step 3 before exporting.",
     decodeTimeout: "Decoding timed out. Try a different file or format, such as MP3 or WAV.",
+    replacementFailed: "Couldn’t open the new file. Your current track and mix settings are still available.",
     unableDecode: "Unable to decode this audio file.",
     autoSyncInconclusive: "Automatic alignment could not find a stable beat. Try another detector or click relationship in Step 2, then recheck.",
   },
@@ -75,7 +69,7 @@ const en = {
     stepLabel: "Step 1",
     title: "Load song",
     sourceAria: "Choose an audio source",
-    loadedLabel: "Ready to analyze",
+    loadedLabel: "Current track",
     tabs: {
       youtube: "YouTube",
       youtubeHint: "Paste a link",
@@ -149,13 +143,20 @@ const en = {
     detectorHelpAria: "Explain tempo detector choice",
     detectorHelp: "Select the detector that best identifies the song's original pulse before it is matched to your target cadence.",
     detectorAuditionHint: "Changing detector updates the recommended click relationship and song tempo for the target cadence.",
+    automaticPattern: "Match pattern to cadence",
+    invalidTarget: (bpm: number) => `Enter 40–240 BPM with at most one decimal place. Your target remains ${bpm} BPM.`,
     clickRatioLabel: "Click relationship",
     clickRatioHelpAria: "Explain click relationship",
-    clickRatioHelp: "Use 1:1, 2:1, or 3:1 to place one, two, or three running clicks on each song beat. The song is then speed-adjusted to reach your target cadence.",
-    advancedRatiosLabel: "Advanced · cross-rhythm",
-    advancedRatiosHint: "3:2 places three clicks across every two song beats. Use it only when it feels natural with the song.",
+    clickRatioHelp: "The first number counts clicks and the second counts song beats. For example, 1:2 gives one click every two beats. A pattern closer to your target needs less speed adjustment.",
+    advancedRatiosLabel: "More click patterns",
+    advancedRatiosHint: "These patterns span two song beats. Audition the result to check how it feels.",
     noCandidates: "No candidates",
+    manualLabel: "Enter the song tempo manually",
+    manualInput: "Original song tempo (40–240 BPM)",
+    stopAnalysisAndApply: "Stop analysis and use this tempo",
+    applyManual: "Use this tempo",
     candidateSources: {
+      manual: "Manual",
       essentia: "Essentia",
       tempocnn: "TempoCNN",
       fallback: "Fallback",
@@ -165,7 +166,7 @@ const en = {
     recommendedLabel: "Recommended",
     setupLabel: "Best match",
     autoMatchedLabel: "Auto matched",
-    modelLabel: "Model",
+    modelLabel: "Source",
     matchingLabel: "Finding the best match…",
     matchingHint: "Analyzing the song pulse, then matching its speed and click to your target cadence.",
     analysisModels: {
@@ -174,7 +175,7 @@ const en = {
       checking: "Checking pulse",
     },
     adjustSetupLabel: "Fine-tune click pattern",
-    songUnchangedHint: "The song is speed-adjusted so the matched click lands at your target cadence.",
+    songUnchangedHint: "Changing music speed also changes the pitch. Try another click pattern to keep the speed closer to the original.",
     musicSpeedLabel: "Music speed",
     originalSpeedLabel: "Original",
     speedUpAmount: (percentage: number) => `+${percentage}%`,
@@ -182,6 +183,7 @@ const en = {
     slowDownAmount: (percentage: number) => `-${percentage}%`,
     slowDownQualifier: "slower",
     relationshipDescriptions: {
+      "1:2": "1 click every 2 beats",
       "1:1": "1 click per beat",
       "2:1": "2 clicks per beat",
       "3:1": "3 clicks per beat",
@@ -194,11 +196,11 @@ const en = {
     targetLabel: "Target cadence",
     targetHelpAria: "Explain target cadence",
     targetHelp: "Target cadence selects the detector relationship and the song speed used for audition and export.",
-    targetRecommendationHint: "We match the most reliable model, click pattern, and song speed to this pace.",
+    targetRecommendationHint: "Choose 40–240 steps per minute. Each click marks one step.",
     customTargetAria: "Custom target BPM",
     customCadenceLabel: "Custom",
     summary: {
-      detected: "Detected pulse",
+      detected: "Song pulse",
       relationship: "Click relationship",
       click: "Click tempo",
       target: "Target",
@@ -245,14 +247,18 @@ const en = {
     previewPrompt: "Preview your current balance and alignment",
     previewBalance: (metronomeVolume: number, overallVolume: number) =>
       `Metronome ${Math.round(metronomeVolume * 100)}% · Overall ${Math.round(overallVolume * 100)}%`,
-    beatHint: "The click is aligned automatically from your selected tempo. Use the 30-second preview to confirm the mix feels right.",
+    beatHint: "If the click sounds early or late, adjust its timing in Metronome settings.",
+    noAlignment: "We couldn’t align the click automatically. Listen to the preview and adjust the timing in Metronome settings.",
+    timingLabel: "Click timing",
+    timingHint: "Move left for earlier clicks or right for later clicks. Changing the cadence or click pattern resets timing.",
+    resetTiming: "Reset timing",
   },
   exportPanel: {
     stepLabel: "Step 4",
     title: "Export WAV",
     artworkEyebrow: "Artwork",
     artworkTitle: "Album cover",
-    artworkHint: "Matched automatically, uploaded, or generated from a template.",
+    artworkHint: "Use a template, upload a picture, or look up the album online.",
     noCover: "No cover selected",
     generatedCoverAlt: "Generated fallback album cover",
     untitled: "Untitled",
@@ -281,13 +287,15 @@ const en = {
     artistPlaceholder: "Enter the artist name",
     album: "Album",
     albumPlaceholder: "Enter the album name",
-    autoCoverTitle: "Automatic cover matching",
-    autoCoverHint: "Enter an artist and album to match cover art. A template is generated if no match is found.",
+    autoCoverTitle: "Optional online lookup",
+    findCover: "Find album cover",
+    removeBeforeLookup: "Remove your uploaded cover to search online.",
+    autoCoverHint: "Find album cover sends the artist and album to MusicBrainz through the RunTempo server and loads images from the Cover Art Archive.",
     coverPreviewAlt: "Selected album cover",
     uploadCover: "Upload cover",
     removeCover: "Remove",
     coverSearching: "Matching cover art…",
-    coverFound: "Cover art matched automatically.",
+    coverFound: "Check the cover before exporting.",
     coverNotFound: "No cover found. The title, artist and BPM template will be used.",
     coverLookupFailed: "Cover lookup is unavailable. The generated template will be used.",
     candidateLabel: "Matching album covers",
@@ -312,8 +320,10 @@ const en = {
     },
     stepHints: {
       1: {
-        title: "Import your music folder",
-        hint: "Choose one folder. Its audio files and subfolders are imported together.",
+        title: "Choose music for your run",
+        hint: (minutes: number, cadences: number[]) => cadences.length === 1
+          ? `Add songs for your ${minutes}-minute mix at ${cadences[0]} BPM.`
+          : `Add songs for your ${minutes}-minute workout across ${cadences.length} stages.`,
       },
       2: {
         title: "Confirm imported tracks",
@@ -325,7 +335,7 @@ const en = {
       },
       4: {
         title: "Choose and order the tracks",
-        hint: "Select a plan, then drag tracks into your preferred order.",
+        hint: "Choose a plan, then use the arrows or drag tracks to change their order.",
       },
       5: {
         title: "Preview and export",
@@ -334,7 +344,7 @@ const en = {
     },
     upload: {
       eyebrow: "Multi-track",
-      title: "Import your music folder",
+      title: "Choose music for your run",
       analyzingAudio: "Importing audio...",
       sourceAria: "Choose a multi-track import source",
       standardizedTab: "Finished tracks",
@@ -351,7 +361,9 @@ const en = {
       rawHint: "Import unprocessed music when needed. These files still use BPM analysis and a generated click.",
       rawFileHint: "Select one or more unprocessed tracks",
       formatsAria: "Supported raw audio formats",
-      chooseFiles: "Choose multiple audio files",
+      chooseFiles: "Choose audio files",
+      stopImport: "Stop import and keep finished tracks",
+      formats: "MP3, WAV, M4A or AAC",
       clearLibrary: "Clear library",
       librarySummary: {
         total: "Library tracks",
@@ -361,7 +373,7 @@ const en = {
         memory: "Audio loading",
         onDemand: "Selected only",
       },
-      hint: "New selections are appended and duplicates are skipped. Tracks stay in this browser; changing the library resets the current mix plan.",
+      hint: "Adding tracks resets the current mix. Duplicate files are skipped.",
       preparingFiles: (count: number) => `Preparing ${count} file(s)...`,
       processingFile: (current: number, total: number, fileName: string) =>
         `Importing ${current}/${total}: ${fileName}`,
@@ -407,6 +419,13 @@ const en = {
       major: "major",
       minor: "minor",
       noCandidates: "No candidates",
+      editBpm: "Edit BPM",
+      filenameBpm: "From filename",
+      enterBpm: "Enter BPM",
+      manualBpm: "Manual BPM",
+      sourceBpm: "Song BPM (40–240)",
+      applyBpm: "Apply BPM",
+      resetBpm: "Reset BPM",
       remove: "Remove track",
       sourceLabels: {
         raw: "Raw · analyze",
@@ -421,6 +440,7 @@ const en = {
       confirmEmbeddedClick: "Already added",
       confirmNoEmbeddedClick: "Not added",
       undoEmbeddedClick: "Add generated click",
+      markEmbeddedClick: "Use existing click",
       interpretations: {
         "1:2": "1:2",
         "2:3": "2:3",
@@ -435,6 +455,9 @@ const en = {
       modeLabel: "Plan mode",
       settingsLabel: "Plan settings",
       previewLabel: "Run preview",
+      durationExceeded: (requested: number, max: number) =>
+        `This workout is ${requested.toLocaleString("en-US")} minutes. Shorten it to ${max} minutes or less to create a mix.`,
+      invalidFields: "Enter a valid value in each field to see the run preview.",
       modes: {
         constant: "Constant",
         progressive: "Progressive",
@@ -503,45 +526,16 @@ const en = {
       },
     },
     actions: {
-      eyebrow: "Planner",
-      title: "Score and generate",
-      plannerModeLabel: "Planner mode",
-      autoPlanner: "Auto · Recommended",
-      localPlanner: "Local",
-      mockPlanner: "Mock Planner",
-      openaiPlanner: "GPT-5.6 Terra Planner",
-      mockPlannerHint:
-        "Uses the local deterministic mock planner. No metadata is sent to the backend.",
+      openaiPlanner: "Use AI to rank tracks",
+      noRankingChoice: "AI ranking needs at least two matching tracks in one stage. You can create this mix on your device.",
       openaiPlannerHint:
-        "Uses the backend GPT-5.6 Terra planner. Only extracted metadata and candidate scores are sent.",
-      autoPlannerHint:
-        "Uses GPT-5.6 Terra first and automatically falls back to the local planner if the API is unavailable.",
-      localPlannerHint:
-        "Deterministic, instant and offline. No API cost.",
-      scoreCandidates: "Score Candidates",
-      generating: "Creating mix...",
-      generateMixPlan: "Create mix",
-      planningError: "Unable to generate a mix plan.",
-      endpointLabel: "Endpoint",
-      sameOriginPlannerEndpoint: "same-origin /api/openai/mix-plan",
-      plannerStates: {
-        ready: {
-          title: "GPT-5.6 Terra is ready",
-          hint: "Press Generate GPT-5.6 Terra Mix Plan to send the ranked candidates to the planner backend.",
-        },
-        running: {
-          title: "GPT-5.6 Terra is planning",
-          hint: "The app is waiting for the GPT-5.6 Terra backend to return ranked track selections.",
-        },
-        complete: {
-          title: "GPT-5.6 Terra plan received",
-          hint: "The selected tracks were returned and converted into an executable mix plan.",
-        },
-        failed: {
-          title: "GPT-5.6 Terra planning failed",
-          hint: "Check the error below, then retry after the backend or API key is fixed.",
-        },
-      },
+        "Optional. Creating an AI mix sends your workout, candidate audio features and scores to OpenAI via the RunTempo server. Audio, filenames and folder paths stay on this device.",
+      fallback: "AI ranking was unavailable. This mix was made on your device. To retry, go back and select AI again.",
+      cancel: "Cancel",
+      generating: "Creating mix…",
+      generateMixPlan: "Create on device",
+      generateAIMixPlan: "Create with AI",
+      planningError: "Unable to build the mix. Try again or replace tracks that cannot be decoded.",
     },
     candidates: {
       eyebrow: "Scores",
@@ -578,6 +572,8 @@ const en = {
       completeHint: "Every cadence used by this run has a compatible track.",
       missingHint: (cadences: string) =>
         `No compatible track for ${cadences} BPM.`,
+      missingBpmHint: (count: number) => `Open Confirm tracks to enter the song BPM for ${count} unmeasured track(s).`,
+      tooShortHint: (count: number) => `${count} track(s) are shorter than one second. Import a longer recording.`,
       clickLockedHint: "Confirmed-click tracks exceed the ±5% limit. Import a track without a click, or one closer to the listed BPM.",
       riskyHint: (cadences: string) =>
         `${cadences} BPM requires more than 15% tempo adjustment. A no-click track can still be used, but the change may be noticeable.`,
@@ -603,7 +599,7 @@ const en = {
       title: "Choose a planning direction",
       sourceLabel: "Plan source",
       sources: {
-        gpt: "GPT API",
+        gpt: "AI-assisted",
         local: "Local",
       },
       names: {
@@ -618,6 +614,8 @@ const en = {
       eyebrow: "Sequence editor",
       title: "Reorder tracks",
       drag: "Drag to reorder",
+      moveTrack: (name: string, direction: number) => `Move ${name} ${direction < 0 ? "earlier" : "later"}`,
+      skippedTracksHint: "The segment ends before every ranked track can play. Move a track earlier to include it.",
       analysis: "Track analysis",
       trimToPlanDuration: "Trim to plan duration",
       trimToPlanDurationHelp: "About trimming to plan duration",
@@ -716,6 +714,10 @@ const en = {
       },
       transitionCrossfade: (seconds: number) =>
         `${seconds.toFixed(1)}s crossfade`,
+      excerptLabel: "Listen to a 20-second excerpt",
+      excerptChoose: "Choose the start or a track change",
+      excerptReady: "Ready to play. Track changes include a short lead-in.",
+      excerptError: "Could not prepare this excerpt. Choose another point or try again.",
       renderMix: "Render Mix",
       renderPreview: "Preview",
       stopPreview: "Stop preview",
@@ -763,11 +765,11 @@ const en = {
       renderError: "Unable to render this mix.",
       warnings: {
         safeStretch: (count: number) =>
-          `${count} block(s) will use simple tempo stretch; pitch may change.`,
+          `${count} part(s) play at an adjusted speed. Pitch changes with speed.`,
         skipStretch: (count: number) =>
           `${count} block(s) are marked skip stretch and will render at original speed with the target cadence click.`,
         unfilledDuration: (duration: string) =>
-          `Selected tracks leave ${duration} of the planned duration unfilled.`,
+          `Selected tracks leave ${duration} unfilled. Go back and add tracks before exporting.`,
       },
     },
   },

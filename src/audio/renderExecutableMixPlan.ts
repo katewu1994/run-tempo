@@ -1,3 +1,4 @@
+import { createRenderCheckpoint } from "./renderCheckpoint";
 import type { ExecutableMixPlan } from "../domain/mixTypes";
 import { addMetronomeGrid } from "./createClickSamples";
 import { getBlockSourceGain } from "./gainEnvelope";
@@ -25,16 +26,27 @@ export async function renderExecutableMixPlan(args: {
   trackAudioMap: TrackAudioMap;
   plan: ExecutableMixPlan;
   options?: Partial<MultiBlockRenderOptions>;
+  excerpt?: { startSec: number; durationSec: number };
+  signal?: AbortSignal;
 }): Promise<AudioBuffer> {
   const options = resolveRenderOptions(
     args.audioContext.sampleRate,
     args.options,
   );
   const totalDurationSec = getTotalDurationSec(args.plan);
-  const outputLength = Math.max(
-    1,
-    Math.ceil(totalDurationSec * options.outputSampleRate),
+  const startSec = args.excerpt?.startSec ?? 0;
+  const endSec = Math.min(totalDurationSec, startSec + (args.excerpt?.durationSec ?? totalDurationSec));
+  const firstFrame = Math.round(startSec * options.outputSampleRate);
+  const outputLength = Math.ceil(endSec * options.outputSampleRate) - firstFrame;
+  if (startSec < 0 || !Number.isFinite(outputLength) || outputLength <= 0) {
+    throw new Error("Invalid render window.");
+  }
+  const blocks = args.plan.blocks.filter(
+    (block) => block.mixStartSec < endSec && block.mixEndSec > startSec,
   );
+  if (blocks.some((block) => !args.trackAudioMap[block.trackId])) {
+    throw new Error("A selected track could not be decoded.");
+  }
   const outputChannelCount = getOutputChannelCount(args.plan, args.trackAudioMap);
   const outputBuffer = args.audioContext.createBuffer(
     outputChannelCount,
@@ -46,20 +58,39 @@ export async function renderExecutableMixPlan(args: {
     (_, channel) => outputBuffer.getChannelData(channel),
   );
   const sourceGainByTrackId = getSourceGainByTrackId({
-    plan: args.plan,
+    plan: { ...args.plan, blocks },
     trackAudioMap: args.trackAudioMap,
     options,
   });
 
+  // Integrate cadence over elapsed time. A crossfade shares its beat and
+  // accent phase with both songs, even when the outgoing duration is off-grid.
+  let origin = { timeSec: 0, beat: 0 };
+  let previousHadGrid = false;
+  let cadence = args.plan.blocks[0]?.targetCadence ?? 0;
+  const cooperate = createRenderCheckpoint(args.signal);
   for (const block of args.plan.blocks) {
-    const sourceBuffer = args.trackAudioMap[block.trackId];
-
-    if (!sourceBuffer) {
-      console.warn(`No decoded audio buffer found for track ${block.trackId}.`);
-      continue;
+    if (block.metronome.enabled && !previousHadGrid) {
+      origin = {
+        timeSec: block.mixStartSec + getMetronomeOffsetSec(block.metronome.offsetMs),
+        beat: 0,
+      };
+      cadence = block.targetCadence;
+    } else if (block.targetCadence !== cadence) {
+      origin = {
+        timeSec: block.mixStartSec,
+        beat: origin.beat + (block.mixStartSec - origin.timeSec) * cadence / 60,
+      };
+      cadence = block.targetCadence;
     }
 
-    renderSourceBlock({
+    previousHadGrid = block.metronome.enabled;
+    if (block.mixStartSec >= endSec || block.mixEndSec < startSec - 0.03) continue;
+    const sourceBuffer = args.trackAudioMap[block.trackId];
+    if (sourceBuffer) await renderSourceBlock({
+      firstFrame,
+      origin,
+      cooperate,
       outputChannels,
       outputSampleRate: options.outputSampleRate,
       sourceBuffer,
@@ -71,8 +102,10 @@ export async function renderExecutableMixPlan(args: {
       addMetronomeGrid({
         outputChannels,
         sampleRate: options.outputSampleRate,
-        startSec: block.mixStartSec + getMetronomeOffsetSec(block.metronome.offsetMs),
+        startSec: block.mixStartSec,
         endSec: block.mixEndSec,
+        outputStartFrame: firstFrame,
+        beatOrigin: origin,
         targetCadence: block.targetCadence,
         clickStyle: block.metronome.clickStyle,
         clickVolume: block.metronome.clickVolume,
@@ -84,12 +117,7 @@ export async function renderExecutableMixPlan(args: {
     }
   }
 
-  applyGain(outputChannels, options.masterGain);
-
-  if (options.preventClipping) {
-    normalizePeak(outputChannels);
-  }
-
+  await finishMix(outputChannels, options, cooperate);
   return outputBuffer;
 }
 
@@ -142,19 +170,16 @@ function calculateBufferRms(buffer: AudioBuffer): number {
     1,
     Math.floor(buffer.length / MAX_LOUDNESS_ANALYSIS_SAMPLES),
   );
+  const channels = Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i));
   let sum = 0;
   let count = 0;
 
   for (let frame = 0; frame < buffer.length; frame += step) {
-    let sample = 0;
-
-    for (let channel = 0; channel < buffer.numberOfChannels; channel += 1) {
-      sample += buffer.getChannelData(channel)[frame] ?? 0;
+    // Measure channel power separately so out-of-phase stereo does not cancel.
+    for (const samples of channels) {
+      sum += samples[frame] * samples[frame];
+      count++;
     }
-
-    const downmixed = sample / buffer.numberOfChannels;
-    sum += downmixed * downmixed;
-    count += 1;
   }
 
   return count > 0 ? Math.sqrt(sum / count) : 0;
@@ -164,7 +189,10 @@ function getMetronomeOffsetSec(offsetMs: number): number {
   return Number.isFinite(offsetMs) ? offsetMs / 1000 : 0;
 }
 
-function renderSourceBlock(args: {
+async function renderSourceBlock(args: {
+  firstFrame: number;
+  origin: { timeSec: number; beat: number };
+  cooperate: () => Promise<void>;
   outputChannels: Float32Array[];
   outputSampleRate: number;
   sourceBuffer: AudioBuffer;
@@ -187,11 +215,11 @@ function renderSourceBlock(args: {
 
   const outputLength = args.outputChannels[0]?.length ?? 0;
   const startFrame = Math.max(
-    0,
+    args.firstFrame,
     Math.ceil(args.block.mixStartSec * args.outputSampleRate),
   );
   const endFrame = Math.min(
-    outputLength,
+    args.firstFrame + outputLength,
     Math.ceil(args.block.mixEndSec * args.outputSampleRate),
   );
   const fadeInSec = Math.max(
@@ -202,7 +230,24 @@ function renderSourceBlock(args: {
   const fadeOutSec = Math.max(0, args.block.transition.fadeOutSec);
   const playbackRate = getBlockPlaybackRate(args.block);
 
+  const channels = args.outputChannels.map((_, index) =>
+    args.sourceBuffer.getChannelData(Math.min(index, args.sourceBuffer.numberOfChannels - 1)),
+  );
+  // Align the incoming song to the shared grid, without moving the clicks.
+  // Advance into spare source audio, or delay under the outgoing crossfade.
+  const interval = 60 / args.block.targetCadence;
+  const onset = args.block.mixStartSec + getMetronomeOffsetSec(args.block.metronome.offsetMs);
+  const beat = args.origin.beat + (onset - args.origin.timeSec) / interval;
+  const advance = (beat - Math.floor(beat)) * interval;
+  const delay = interval - advance;
+  const spare = (args.sourceBuffer.duration - sourceEndSec) / playbackRate;
+  const canDelay = delay <= fadeInSec / 2;
+  const shift = !args.block.metronome.enabled ? 0
+    : advance <= spare && (!canDelay || advance <= delay) ? advance
+    : canDelay ? -delay : 0;
+  const sourceRate = args.sourceBuffer.sampleRate;
   for (let outputFrame = startFrame; outputFrame < endFrame; outputFrame += 1) {
+    if ((outputFrame - startFrame) % 65536 === 0) await args.cooperate();
     const outputTimeSec = outputFrame / args.outputSampleRate;
 
     if (outputTimeSec >= args.block.mixEndSec) {
@@ -210,9 +255,10 @@ function renderSourceBlock(args: {
     }
 
     const timeInBlockSec = outputTimeSec - args.block.mixStartSec;
-    const sourceTimeSec = sourceStartSec + timeInBlockSec * playbackRate;
+    if (timeInBlockSec + shift < 0) continue;
+    const sourceTimeSec = sourceStartSec + (timeInBlockSec + shift) * playbackRate;
 
-    if (sourceTimeSec >= sourceEndSec) {
+    if (sourceTimeSec >= sourceEndSec + Math.max(0, shift) * playbackRate) {
       break;
     }
 
@@ -224,18 +270,14 @@ function renderSourceBlock(args: {
       baseGain: args.sourceGain,
     });
 
-    for (
-      let outputChannel = 0;
-      outputChannel < args.outputChannels.length;
-      outputChannel += 1
-    ) {
-      args.outputChannels[outputChannel][outputFrame] +=
-        readConvertedSourceSample({
-          sourceBuffer: args.sourceBuffer,
-          sourceTimeSec,
-          outputChannel,
-          outputChannelCount: args.outputChannels.length,
-        }) * gain;
+    const position = sourceTimeSec * sourceRate;
+    const left = Math.min(Math.floor(position), channels[0].length - 1);
+    const right = Math.min(left + 1, channels[0].length - 1);
+    const fraction = position - left;
+    for (let i = 0; i < channels.length; i++) {
+      const samples = channels[i];
+      args.outputChannels[i][outputFrame - args.firstFrame] +=
+        (samples[left] * (1 - fraction) + samples[right] * fraction) * gain;
     }
   }
 }
@@ -250,55 +292,6 @@ function getBlockPlaybackRate(block: ExecutableMixPlan["blocks"][number]): numbe
   }
 
   return block.stretchRatio;
-}
-
-function readConvertedSourceSample(args: {
-  sourceBuffer: AudioBuffer;
-  sourceTimeSec: number;
-  outputChannel: number;
-  outputChannelCount: number;
-}): number {
-  const sourceChannelCount = args.sourceBuffer.numberOfChannels;
-
-  if (sourceChannelCount === 0) {
-    return 0;
-  }
-
-  if (args.outputChannelCount === 1 && sourceChannelCount > 1) {
-    let sum = 0;
-
-    for (let channel = 0; channel < sourceChannelCount; channel += 1) {
-      sum += readSourceSample(args.sourceBuffer, channel, args.sourceTimeSec);
-    }
-
-    return sum / sourceChannelCount;
-  }
-
-  const sourceChannel =
-    sourceChannelCount === 1
-      ? 0
-      : Math.min(args.outputChannel, sourceChannelCount - 1);
-
-  return readSourceSample(args.sourceBuffer, sourceChannel, args.sourceTimeSec);
-}
-
-function readSourceSample(
-  sourceBuffer: AudioBuffer,
-  channel: number,
-  timeSec: number,
-): number {
-  const sourceFrame = timeSec * sourceBuffer.sampleRate;
-  const frame0 = Math.floor(sourceFrame);
-
-  if (frame0 < 0 || frame0 >= sourceBuffer.length) {
-    return 0;
-  }
-
-  const frame1 = Math.min(sourceBuffer.length - 1, frame0 + 1);
-  const ratio = sourceFrame - frame0;
-  const samples = sourceBuffer.getChannelData(channel);
-
-  return samples[frame0] * (1 - ratio) + samples[frame1] * ratio;
 }
 
 function getTotalDurationSec(plan: ExecutableMixPlan): number {
@@ -331,34 +324,26 @@ function getOutputChannelCount(
   return maxSourceChannelCount || 2;
 }
 
-function applyGain(channels: Float32Array[], gain: number) {
-  const finiteGain = Number.isFinite(gain) ? Math.max(0, gain) : 0;
-
-  for (const channel of channels) {
-    for (let i = 0; i < channel.length; i += 1) {
-      channel[i] *= finiteGain;
-    }
-  }
-}
-
-function normalizePeak(channels: Float32Array[]) {
+async function finishMix(
+  channels: Float32Array[],
+  options: ResolvedRenderOptions,
+  cooperate: () => Promise<void>,
+) {
   let peak = 0;
-
-  for (const channel of channels) {
-    for (let i = 0; i < channel.length; i += 1) {
-      peak = Math.max(peak, Math.abs(channel[i]));
+  if (options.preventClipping) {
+    for (const channel of channels) {
+      for (let i = 0; i < channel.length; i++) {
+        if (i % 65536 === 0) await cooperate();
+        peak = Math.max(peak, Math.abs(channel[i]));
+      }
     }
   }
-
-  if (peak <= 1) {
-    return;
-  }
-
-  const normalizationGain = 1 / peak;
-
+  const gain = peak * options.masterGain > 1 ? 1 / peak : options.masterGain;
+  if (gain === 1) return;
   for (const channel of channels) {
-    for (let i = 0; i < channel.length; i += 1) {
-      channel[i] *= normalizationGain;
+    for (let i = 0; i < channel.length; i++) {
+      if (i % 65536 === 0) await cooperate();
+      channel[i] *= gain;
     }
   }
 }

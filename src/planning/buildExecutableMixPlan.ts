@@ -16,6 +16,8 @@ import {
 
 type ExecutableBlock = ExecutableMixPlan["blocks"][number];
 
+export const DEFAULT_MIX_CROSSFADE_SEC = 6;
+
 const MIN_REQUIRED_CLICK_VOLUME = 0.1;
 const REQUIRED_CLICK_STYLE: MetronomeClickStyle = "sharp_beep";
 const REQUIRED_ACCENT_EVERY: MetronomePreference["accentEvery"] = 4;
@@ -47,129 +49,18 @@ export function buildExecutableMixPlan(args: {
       continue;
     }
 
-    let cursorSec = segment.startSec;
-    let previousBlock: ExecutableBlock | null = null;
-
-    if (cursorSec >= segment.endSec) {
-      continue;
-    }
-
-    const resolvedSelections = resolveSelectionsForSegment(
+    const segmentBlocks = buildSegmentBlocks({
       segment,
-      segmentPlan.rankedTrackSelections,
+      selections: segmentPlan.rankedTrackSelections,
       tracksById,
-    );
-
-    if (resolvedSelections.length === 0) {
-      console.warn(`No usable selections found for segment ${segment.segmentId}.`);
-      continue;
-    }
-
-    let selectionIndex = 0;
-
-    while (cursorSec < segment.endSec) {
-      if (selectionIndex >= resolvedSelections.length) {
-        if (!args.allowLoop) {
-          break;
-        }
-
-        selectionIndex = 0;
-      }
-
-      const resolved = resolvedSelections[selectionIndex];
-      selectionIndex += 1;
-
-      const requestedCrossfadeSec = previousBlock
-        ? getBarAlignedCrossfadeSec(
-            args.crossfadeSec,
-            segment.targetCadence,
-            REQUIRED_ACCENT_EVERY,
-          )
-        : 0;
-      let crossfadeWithPreviousSec = previousBlock
-        ? Math.min(
-            requestedCrossfadeSec,
-            getBlockDuration(previousBlock) / 2,
-            resolved.blockDurationSec / 2,
-          )
-        : 0;
-      let mixStartSec = Math.max(
-        segment.startSec,
-        cursorSec - crossfadeWithPreviousSec,
-      );
-      let mixEndSec = shouldTrimAtSegmentEnd
-        ? Math.min(segment.endSec, mixStartSec + resolved.blockDurationSec)
-        : mixStartSec + resolved.blockDurationSec;
-      crossfadeWithPreviousSec = previousBlock
-        ? Math.min(
-            crossfadeWithPreviousSec,
-            getBlockDuration(previousBlock) / 2,
-            Math.max(0, mixEndSec - mixStartSec) / 2,
-          )
-        : 0;
-      mixStartSec = Math.max(
-        segment.startSec,
-        cursorSec - crossfadeWithPreviousSec,
-      );
-      mixEndSec = shouldTrimAtSegmentEnd
-        ? Math.min(segment.endSec, mixStartSec + resolved.blockDurationSec)
-        : mixStartSec + resolved.blockDurationSec;
-
-      if (mixEndSec <= cursorSec) {
-        break;
-      }
-
-      const usedMixDurationSec = mixEndSec - mixStartSec;
-      const block: ExecutableBlock = {
-        blockId: `${segment.segmentId}-block-${blocks.length + 1}`,
-        segmentId: segment.segmentId,
-        trackId: resolved.track.trackId,
-        mixStartSec,
-        mixEndSec,
-        sourceStartSec: 0,
-        sourceEndSec: Math.min(
-          resolved.track.durationSec,
-          usedMixDurationSec * resolved.playbackRate,
-        ),
-        targetCadence: segment.targetCadence,
-        cadenceRamp: segment.cadenceRamp,
-        selectedSourceBpm: resolved.selectedSourceBpm,
-        interpretation: resolved.selection.selectedBpmInterpretation,
-        stretchRatio: resolved.stretchRatio,
-        stretchDecision: resolved.stretchDecision,
-        metronome: {
-          enabled:
-            resolved.track.sourceKind !== "standardized" &&
-            resolved.track.embeddedClickStatus !== "confirmed",
-          ...getRequiredMetronomePreference(
-            resolved.selection.metronomePreference,
-          ),
-          offsetMs: 0,
-        },
-        transition: {
-          fadeInSec: 0,
-          fadeOutSec: 0,
-          crossfadeWithPreviousSec: 0,
-        },
-      };
-      block.transition.crossfadeWithPreviousSec = crossfadeWithPreviousSec;
-      block.transition.fadeInSec = crossfadeWithPreviousSec;
-
-      if (previousBlock) {
-        previousBlock.transition.fadeOutSec = crossfadeWithPreviousSec;
-      }
-
-      blocks.push(block);
-      previousBlock = block;
-      cursorSec = block.mixEndSec;
-    }
-
-    if (cursorSec < segment.endSec) {
-      console.warn(
-        `Selected tracks filled ${Math.round(cursorSec - segment.startSec)}s of ${Math.round(
-          segment.endSec - segment.startSec,
-        )}s for segment ${segment.segmentId}.`,
-      );
+      crossfadeSec: args.crossfadeSec,
+      allowLoop: args.allowLoop ?? false,
+      trim: shouldTrimAtSegmentEnd,
+    });
+    for (const block of segmentBlocks) blocks.push(block);
+    const end = segmentBlocks[segmentBlocks.length - 1]?.mixEndSec ?? segment.startSec;
+    if (end < segment.endSec) {
+      console.warn(`Selected tracks did not fill segment ${segment.segmentId}.`);
     }
   }
 
@@ -186,6 +77,135 @@ export function buildExecutableMixPlan(args: {
         : renderedDurationSec,
     blocks,
   };
+}
+
+// Used during ranking and final rendering so the same stretch, crossfade and
+// trim rules decide exactly which tracks will play.
+export function buildSegmentBlocks({
+  segment, selections, tracksById, crossfadeSec, allowLoop, trim,
+}: {
+  segment: RunSegment;
+  selections: OpenAISelectionPlan["segmentPlans"][number]["rankedTrackSelections"];
+  tracksById: Map<string, TrackFeature>;
+  crossfadeSec: number;
+  allowLoop: boolean;
+  trim: boolean;
+}): ExecutableBlock[] {
+  const blocks: ExecutableBlock[] = [];
+  let cursorSec = segment.startSec;
+  let previousBlock: ExecutableBlock | null = null;
+
+  if (cursorSec >= segment.endSec) return blocks;
+
+  const resolvedSelections = resolveSelectionsForSegment(
+    segment,
+    selections,
+    tracksById,
+  );
+
+  if (resolvedSelections.length === 0) {
+    return blocks;
+  }
+
+  let selectionIndex = 0;
+
+  while (cursorSec < segment.endSec) {
+    if (selectionIndex >= resolvedSelections.length) {
+      if (!allowLoop) {
+        break;
+      }
+
+      selectionIndex = 0;
+    }
+
+    const resolved = resolvedSelections[selectionIndex];
+    selectionIndex += 1;
+
+    const requestedCrossfadeSec = previousBlock
+      ? getBarAlignedCrossfadeSec(
+          crossfadeSec,
+          segment.targetCadence,
+          REQUIRED_ACCENT_EVERY,
+        )
+      : 0;
+    let crossfadeWithPreviousSec = previousBlock
+      ? Math.min(
+          requestedCrossfadeSec,
+          getBlockDuration(previousBlock) / 2,
+          resolved.blockDurationSec / 2,
+        )
+      : 0;
+    let mixStartSec = Math.max(
+      segment.startSec,
+      cursorSec - crossfadeWithPreviousSec,
+    );
+    let mixEndSec = trim
+      ? Math.min(segment.endSec, mixStartSec + resolved.blockDurationSec)
+      : mixStartSec + resolved.blockDurationSec;
+    crossfadeWithPreviousSec = previousBlock
+      ? Math.min(
+          crossfadeWithPreviousSec,
+          getBlockDuration(previousBlock) / 2,
+          Math.max(0, mixEndSec - mixStartSec) / 2,
+        )
+      : 0;
+    mixStartSec = Math.max(
+      segment.startSec,
+      cursorSec - crossfadeWithPreviousSec,
+    );
+    mixEndSec = trim
+      ? Math.min(segment.endSec, mixStartSec + resolved.blockDurationSec)
+      : mixStartSec + resolved.blockDurationSec;
+
+    if (mixEndSec <= cursorSec) {
+      break;
+    }
+
+    const usedMixDurationSec = mixEndSec - mixStartSec;
+    const block: ExecutableBlock = {
+      blockId: `${segment.segmentId}-block-${blocks.length + 1}`,
+      segmentId: segment.segmentId,
+      trackId: resolved.track.trackId,
+      mixStartSec,
+      mixEndSec,
+      sourceStartSec: 0,
+      sourceEndSec: Math.min(
+        resolved.track.durationSec,
+        usedMixDurationSec * resolved.playbackRate,
+      ),
+      targetCadence: segment.targetCadence,
+      cadenceRamp: segment.cadenceRamp,
+      selectedSourceBpm: resolved.selectedSourceBpm,
+      interpretation: resolved.selection.selectedBpmInterpretation,
+      stretchRatio: resolved.stretchRatio,
+      stretchDecision: resolved.stretchDecision,
+      metronome: {
+        enabled:
+          resolved.track.sourceKind !== "standardized" &&
+          resolved.track.embeddedClickStatus !== "confirmed",
+        ...getRequiredMetronomePreference(
+          resolved.selection.metronomePreference,
+        ),
+        offsetMs: 0,
+      },
+      transition: {
+        fadeInSec: 0,
+        fadeOutSec: 0,
+        crossfadeWithPreviousSec: 0,
+      },
+    };
+    block.transition.crossfadeWithPreviousSec = crossfadeWithPreviousSec;
+    block.transition.fadeInSec = crossfadeWithPreviousSec;
+
+    if (previousBlock) {
+      previousBlock.transition.fadeOutSec = crossfadeWithPreviousSec;
+    }
+
+    blocks.push(block);
+    previousBlock = block;
+    cursorSec = block.mixEndSec;
+  }
+  return blocks;
 }
 
 function resolveSelectionsForSegment(
@@ -206,7 +226,10 @@ function resolveSelectionsForSegment(
       selection.selectedBpmInterpretation,
     );
 
-    if (selectedSourceBpm === null) {
+    if (
+      selectedSourceBpm === null || !Number.isFinite(selectedSourceBpm) || selectedSourceBpm <= 0 ||
+      (trackHasEmbeddedClick(track) && selection.selectedBpmInterpretation !== "1:1")
+    ) {
       console.warn(
         `Track ${track.trackId} does not have a ${selection.selectedBpmInterpretation} BPM candidate.`,
       );
@@ -226,7 +249,7 @@ function resolveSelectionsForSegment(
       playbackRate,
     );
 
-    if (blockDurationSec <= 0) {
+    if (track.durationSec < 1 || blockDurationSec <= 0) {
       return [];
     }
 
@@ -287,7 +310,7 @@ function getStretchDecision(
 
   if (
     trackHasEmbeddedClick(track) &&
-    requiredStretchPercent > MAX_EMBEDDED_CLICK_STRETCH_PERCENT
+    requiredStretchPercent > MAX_EMBEDDED_CLICK_STRETCH_PERCENT + 1e-9
   ) {
     return "skip_stretch";
   }

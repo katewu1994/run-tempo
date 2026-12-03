@@ -11,6 +11,7 @@ export function addClickToChannel(args: {
   channel: Float32Array;
   sampleRate: number;
   timeSec: number;
+  outputStartFrame?: number;
   style: ClickStyle;
   gain: number;
   isAccent: boolean;
@@ -27,9 +28,9 @@ export function addClickToChannel(args: {
   let previousNoise = 0;
 
   for (let i = 0; i < clickLength; i += 1) {
-    const outputIndex = startFrame + i;
+    const outputIndex = startFrame + i - (args.outputStartFrame ?? 0);
 
-    if (outputIndex < 0 || outputIndex >= args.channel.length) {
+    if (outputIndex >= args.channel.length) {
       continue;
     }
 
@@ -49,6 +50,7 @@ export function addClickToChannel(args: {
     });
 
     previousNoise = sample.noise;
+    if (outputIndex < 0) continue;
     args.channel[outputIndex] += clamp(sample.value * gain, -1, 1);
   }
 }
@@ -59,6 +61,8 @@ export function addMetronomeGrid(args: {
   startSec: number;
   endSec: number;
   targetCadence: number;
+  beatOrigin?: { timeSec: number; beat: number };
+  outputStartFrame?: number;
   clickStyle: ClickStyle;
   clickVolume: number;
   accentEvery: 0 | 2 | 4 | 8;
@@ -76,13 +80,19 @@ export function addMetronomeGrid(args: {
 
   const intervalSec = 60 / args.targetCadence;
   const baseGain = Math.max(0, args.clickVolume) * Math.max(0, args.gain);
-  let beatIndex = 0;
-
-  for (
-    let clickTimeSec = args.startSec;
-    clickTimeSec < args.endSec;
-    clickTimeSec += intervalSec
-  ) {
+  const origin = args.beatOrigin ?? { timeSec: args.startSec, beat: 0 };
+  const firstFrame = args.outputStartFrame ?? 0;
+  // Include the tail of a click that began just before a preview window.
+  const from = Math.max(args.startSec, firstFrame / args.sampleRate -
+    CLICK_DURATIONS_SEC[args.clickStyle]);
+  const to = Math.min(args.endSec,
+    (firstFrame + args.outputChannels[0].length) / args.sampleRate);
+  const beatAt = (time: number) => origin.beat + (time - origin.timeSec) / intervalSec;
+  // Half-open intervals assign a boundary click to exactly one adjacent block.
+  const firstBeat = Math.ceil(beatAt(from) - 1e-9);
+  const endBeat = Math.ceil(beatAt(to) - 1e-9);
+  for (let beatIndex = firstBeat; beatIndex < endBeat; beatIndex++) {
+    const clickTimeSec = origin.timeSec + (beatIndex - origin.beat) * intervalSec;
     const elapsedSec = clickTimeSec - args.startSec;
     const remainingSec = args.endSec - clickTimeSec;
     const fadeInGain = args.fadeInSec
@@ -100,13 +110,12 @@ export function addMetronomeGrid(args: {
         channel,
         sampleRate: args.sampleRate,
         timeSec: clickTimeSec,
+        outputStartFrame: firstFrame,
         style: args.clickStyle,
         gain,
         isAccent,
       });
     }
-
-    beatIndex += 1;
   }
 }
 

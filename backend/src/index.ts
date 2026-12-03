@@ -50,6 +50,14 @@ const youtubeImportRateLimit = createFixedWindowRateLimit({
 const youtubeImportConcurrency = createConcurrencyLimiter(
   readPositiveInteger(process.env.YOUTUBE_IMPORT_CONCURRENCY, 2),
 );
+const plannerRateLimit = createFixedWindowRateLimit({
+  maxRequests: readPositiveInteger(process.env.OPENAI_PLAN_RATE_LIMIT, 10),
+  windowMs: 15 * 60 * 1000,
+  message: "Too many AI ranking requests. Try again later.",
+});
+const plannerConcurrency = createConcurrencyLimiter(
+  readPositiveInteger(process.env.OPENAI_PLAN_CONCURRENCY, 3),
+);
 
 const app = express();
 
@@ -134,12 +142,23 @@ app.post("/api/youtube/import", youtubeImportRateLimit, async (req, res) => {
   }
 });
 
-app.post("/api/openai/mix-plan", async (req, res) => {
+app.post("/api/openai/mix-plan", plannerRateLimit, async (req, res) => {
+  const release = plannerConcurrency.tryAcquire();
+  if (!release) {
+    res.setHeader("Retry-After", "5");
+    res.status(503).json({ error: "AI ranking is busy. Try again shortly." });
+    return;
+  }
+
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  res.once("close", cancel);
   try {
     const input = parsePlannerInput(req.body);
-    const selectionPlan = await createOpenAISelectionPlan(input);
+    const selectionPlan = await createOpenAISelectionPlan(input, controller.signal);
     res.json(selectionPlan);
   } catch (error) {
+    if (controller.signal.aborted) return;
     if (error instanceof ZodError) {
       res.status(400).json({
         error: "Invalid planner request.",
@@ -153,12 +172,15 @@ app.post("/api/openai/mix-plan", async (req, res) => {
 
     console.error("OpenAI planner request failed", {
       errorName: error instanceof Error ? error.name : "UnknownError",
-      message: error instanceof Error ? error.message : String(error),
+      message: safeMessage,
     });
 
     res.status(status).json({
       error: safeMessage,
     });
+  } finally {
+    res.off("close", cancel);
+    release();
   }
 });
 
