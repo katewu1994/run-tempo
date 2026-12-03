@@ -1,3 +1,4 @@
+import { createRenderCheckpoint } from "./renderCheckpoint";
 import type { RawEnergyFeatures } from "../domain/mixTypes";
 
 export type WavArtwork = {
@@ -27,15 +28,61 @@ export function audioBufferToWavBlob(
   audioBuffer: AudioBuffer,
   metadata?: WavMetadata,
 ): Blob {
+  return new Blob([...wavParts(audioBuffer, metadata)], { type: "audio/wav" });
+}
+
+export async function encodeWav(
+  audioBuffer: AudioBuffer,
+  metadata: WavMetadata,
+  signal: AbortSignal,
+): Promise<Blob> {
+  const cooperate = createRenderCheckpoint(signal);
+  const parts: BlobPart[] = [];
+  for (const part of wavParts(audioBuffer, metadata)) {
+    await cooperate();
+    parts.push(part);
+  }
+  return new Blob(parts, { type: "audio/wav" });
+}
+
+function* wavParts(audioBuffer: AudioBuffer, metadata?: WavMetadata): Generator<BlobPart> {
   const bytesPerSample = 2;
   const channelCount = audioBuffer.numberOfChannels;
   const sampleRate = audioBuffer.sampleRate;
   const frameCount = audioBuffer.length;
-  const dataSize = frameCount * channelCount * bytesPerSample;
   const channels = Array.from({ length: channelCount }, (_, channel) =>
     audioBuffer.getChannelData(channel),
   );
 
+  const envelope = createWavEnvelope(channelCount, sampleRate, frameCount, metadata);
+  yield envelope.header;
+  const chunkFrames = 65536;
+  const pcm = new Uint8Array(Math.min(chunkFrames, frameCount) * channelCount * bytesPerSample);
+  const view = new DataView(pcm.buffer);
+  for (let first = 0; first < frameCount; first += chunkFrames) {
+    const end = Math.min(first + chunkFrames, frameCount);
+    let offset = 0;
+    for (let frame = first; frame < end; frame++) {
+      for (let channel = 0; channel < channelCount; channel++) {
+        view.setInt16(offset, sampleToPcm16(channels[channel][frame] ?? 0), true);
+        offset += bytesPerSample;
+      }
+    }
+    yield new Blob([pcm.subarray(0, offset)]);
+  }
+  yield envelope.tags;
+}
+
+export function sampleToPcm16(sample: number): number {
+  const clamped = clamp(sample, -1, 1);
+  return Math.trunc(clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff);
+}
+
+export function createWavEnvelope(
+  channelCount: number, sampleRate: number, frameCount: number, metadata?: WavMetadata,
+): { header: Blob; tags: Blob } {
+  const bytesPerSample = 2;
+  const dataSize = frameCount * channelCount * bytesPerSample;
   const formatData = new Uint8Array(16);
   const formatView = new DataView(formatData.buffer);
   formatView.setUint16(0, 1, true);
@@ -45,22 +92,10 @@ export function audioBufferToWavBlob(
   formatView.setUint16(12, channelCount * bytesPerSample, true);
   formatView.setUint16(14, 16, true);
 
-  const audioData = new Uint8Array(dataSize);
-  const audioView = new DataView(audioData.buffer);
-  let offset = 0;
-  for (let frame = 0; frame < frameCount; frame += 1) {
-    for (let channel = 0; channel < channelCount; channel += 1) {
-      const sample = clamp(channels[channel][frame] ?? 0, -1, 1);
-      const intSample = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
-      audioView.setInt16(offset, intSample, true);
-      offset += bytesPerSample;
-    }
-  }
-
-  const chunks = [
-    createRiffChunk("fmt ", formatData),
-    createRiffChunk("data", audioData),
-  ];
+  const dataHeader = new Uint8Array(8);
+  dataHeader.set(asciiBytes("data"));
+  new DataView(dataHeader.buffer).setUint32(4, dataSize, true);
+  const chunks: Uint8Array[] = [];
   const infoChunk = createInfoChunk(metadata);
   const id3Chunk = createId3Chunk(metadata);
   const runTempoChunk = createRunTempoChunk(metadata?.runTempo);
@@ -75,14 +110,19 @@ export function audioBufferToWavBlob(
     chunks.push(runTempoChunk);
   }
 
-  const riffBody = concatBytes([asciiBytes("WAVE"), ...chunks]);
-  const header = new Uint8Array(8);
-  const headerView = new DataView(header.buffer);
+  const format = createRiffChunk("fmt ", formatData);
+  const riffSize = 4 + format.length + dataHeader.length + dataSize +
+    chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  if (riffSize > 0xffffffff) throw new RangeError("Mix exceeds the WAV size limit.");
+  const header = new Uint8Array(12);
   header.set(asciiBytes("RIFF"), 0);
-  headerView.setUint32(4, riffBody.byteLength, true);
+  new DataView(header.buffer).setUint32(4, riffSize, true);
+  header.set(asciiBytes("WAVE"), 8);
 
-  const fileBytes = concatBytes([header, riffBody]);
-  return new Blob([fileBytes.buffer as ArrayBuffer], { type: "audio/wav" });
+  return {
+    header: new Blob([header, format.buffer as ArrayBuffer, dataHeader]),
+    tags: new Blob(chunks.map((chunk) => chunk.buffer as ArrayBuffer)),
+  };
 }
 
 function createRunTempoChunk(

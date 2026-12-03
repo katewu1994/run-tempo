@@ -9,9 +9,9 @@ export function createMetronomeBuffer(
   sampleRate: number,
   settings: MetronomeSettings,
 ): AudioBuffer {
-  const samples = createMetronomeSamples(durationSec, sampleRate, settings);
-  const buffer = audioContext.createBuffer(1, samples.length, sampleRate);
-  buffer.getChannelData(0).set(samples);
+  const length = Math.max(1, Math.ceil(durationSec * sampleRate));
+  const buffer = audioContext.createBuffer(1, length, sampleRate);
+  writeMetronomeSamples(buffer.getChannelData(0), sampleRate, settings);
   return buffer;
 }
 
@@ -22,18 +22,25 @@ export function createMetronomeSamples(
 ): Float32Array {
   const length = Math.max(1, Math.ceil(durationSec * sampleRate));
   const output = new Float32Array(length);
+  writeMetronomeSamples(output, sampleRate, settings);
+  return output;
+}
+
+function writeMetronomeSamples(
+  output: Float32Array,
+  sampleRate: number,
+  settings: MetronomeSettings,
+): void {
   const beatIntervalSec = 60 / clamp(settings.targetBpm, 40, 720);
   const clickLength = Math.max(1, Math.floor(CLICK_DURATION_SEC * sampleRate));
   const offsetSamples = Math.round((settings.offsetMs / 1000) * sampleRate);
-  let beatIndex = 0;
-
-  for (
-    let beatStart = offsetSamples;
-    beatStart < length;
-    beatStart += Math.round(beatIntervalSec * sampleRate)
-  ) {
+  // Round absolute positions so fractional sample intervals cannot accumulate drift.
+  for (let beatIndex = 0; ; beatIndex += 1) {
+    const beatStart = offsetSamples + Math.round(beatIndex * beatIntervalSec * sampleRate);
+    if (!Number.isFinite(beatStart) || beatStart >= output.length) {
+      break;
+    }
     if (beatStart + clickLength < 0) {
-      beatIndex += 1;
       continue;
     }
 
@@ -41,10 +48,7 @@ export function createMetronomeSamples(
       settings.accentEvery > 0 && beatIndex % settings.accentEvery === 0;
 
     writeClick(output, beatStart, clickLength, sampleRate, settings, isAccent, beatIndex);
-    beatIndex += 1;
   }
-
-  return output;
 }
 
 function writeClick(

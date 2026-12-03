@@ -7,3 +7,9 @@ dist-*
 Dockerfile
 README.md
 docs
+
+**/.env*
+**/*cookies*.txt
+**/.venv
+**/node_modules
+**/dist

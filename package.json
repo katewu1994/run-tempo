@@ -10,6 +10,9 @@
     "dev:backend": "npm --prefix backend run dev",
     "setup:youtube": "npm --prefix backend run setup:youtube",
     "build": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json && vite build",
+    "check": "npm test && npm run build && npm --prefix backend run build",
+    "test": "npm run test:bpm && npm run test:export && npm run test:multi && npm run test:backend",
+    "test:browser": "node scripts/browser-smoke.mjs",
     "test:bpm": "node scripts/run-bpm-tests.mjs",
     "test:backend": "npm --prefix backend test",
     "test:export": "node scripts/run-export-tests.mjs",
@@ -28,6 +31,7 @@
     "@types/react-dom": "^18.3.7",
     "@vitejs/plugin-react": "^4.7.0",
     "concurrently": "^9.2.1",
+    "playwright-core": "^1.62.1",
     "typescript": "^5.6.3",
     "vite": "^6.4.3"
   }

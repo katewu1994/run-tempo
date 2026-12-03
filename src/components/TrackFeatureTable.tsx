@@ -1,5 +1,7 @@
+import { useId, useRef } from "react";
 import { Trash2 } from "lucide-react";
 import type { TrackFeature } from "../domain/mixTypes";
+import { getTrackTempo } from "../planning/trackTempo";
 import { formatBpm, formatDuration } from "../utils/format";
 import {
   getLocalizedBpmInterpretation,
@@ -9,6 +11,7 @@ import {
 type TrackFeatureTableProps = {
   tracks: TrackFeature[];
   copy: MultiTrackCopy["tracks"];
+  onTempoChange?: (trackId: string, bpm: number | null) => void;
   onRemove?: (trackId: string) => void;
   onEmbeddedClickChange?: (trackId: string, isConfirmed: boolean) => void;
 };
@@ -17,6 +20,7 @@ export function TrackFeatureTable({
   tracks,
   copy,
   onRemove,
+  onTempoChange,
   onEmbeddedClickChange,
 }: TrackFeatureTableProps) {
   return (
@@ -84,21 +88,33 @@ export function TrackFeatureTable({
                         </span>
                       </div>
                     ) : null}
-                    {track.embeddedClickStatus === "confirmed" &&
+                    {track.embeddedClickStatus !== "suspected" &&
                     track.sourceKind === "raw" &&
                     onEmbeddedClickChange ? (
                       <button
                         type="button"
                         className="text-action embedded-click-confirm"
-                        onClick={() => onEmbeddedClickChange(track.trackId, false)}
+                        onClick={() => onEmbeddedClickChange(
+                          track.trackId, track.embeddedClickStatus !== "confirmed",
+                        )}
                       >
-                        {copy.undoEmbeddedClick}
+                        {track.embeddedClickStatus === "confirmed"
+                          ? copy.undoEmbeddedClick
+                          : copy.markEmbeddedClick}
                       </button>
                     ) : null}
                   </div>
                 </td>
                 <td>{formatDuration(track.durationSec)}</td>
-                <td>{formatBpm(track.detectedBpm)}</td>
+                <td>
+                  {formatBpm(getTrackTempo(track))}
+                  {track.filenameBpm && !track.detectedBpm && !track.manualBpm ? (
+                    <small className="track-relative-path">{copy.filenameBpm}</small>
+                  ) : null}
+                  {track.sourceKind === "raw" && onTempoChange ? (
+                    <TrackTempoEditor track={track} copy={copy} onChange={onTempoChange} />
+                  ) : null}
+                </td>
                 <td>
                   <div className="inline-tags">
                     {track.bpmCandidates.length > 0 ? (
@@ -143,6 +159,47 @@ export function TrackFeatureTable({
         </table>
       </div>
     </section>
+  );
+}
+
+function TrackTempoEditor({ track, copy, onChange }: {
+  track: TrackFeature;
+  copy: MultiTrackCopy["tracks"];
+  onChange: NonNullable<TrackFeatureTableProps["onTempoChange"]>;
+}) {
+  const inputId = useId();
+  const disclosure = useRef<HTMLDetailsElement>(null);
+  const commit = (value: number | null) => {
+    onChange(track.trackId, value);
+    if (disclosure.current) {
+      disclosure.current.open = false;
+      disclosure.current.querySelector("summary")?.focus();
+    }
+  };
+  const label = track.manualBpm ? copy.manualBpm : getTrackTempo(track) ? copy.editBpm : copy.enterBpm;
+
+  return (
+    <details ref={disclosure} className="track-tempo-editor">
+      <summary>{label}<span className="sr-only"> · {track.fileName}</span></summary>
+      <form onSubmit={(event) => {
+        event.preventDefault();
+        commit(Number(new FormData(event.currentTarget).get("tempo")));
+      }}>
+        <label htmlFor={inputId}>{copy.sourceBpm}<span className="sr-only"> · {track.fileName}</span></label>
+        <input
+          key={track.manualBpm ?? "detected"}
+          id={inputId} name="tempo" type="number" inputMode="decimal"
+          required step={0.1} min={40} max={240}
+          defaultValue={getTrackTempo(track) ?? ""}
+        />
+        <button type="submit" className="text-action">{copy.applyBpm}</button>
+        {track.manualBpm != null ? (
+          <button type="button" className="text-action" onClick={() => commit(null)}>
+            {copy.resetBpm}
+          </button>
+        ) : null}
+      </form>
+    </details>
   );
 }
 

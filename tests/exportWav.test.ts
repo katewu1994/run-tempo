@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   audioBufferToWavBlob,
   createWavFileName,
+  encodeWav,
 } from "../src/audio/exportWav";
 
 test("export filename uses song title and target BPM", () => {
@@ -110,3 +111,88 @@ function findAscii(bytes: Uint8Array, value: string): number {
 
   return -1;
 }
+
+test("chunked stereo export preserves samples across the boundary and supports cancellation", async () => {
+  const left = new Float32Array(65537).fill(1);
+  const right = new Float32Array(65537).fill(-1);
+  left[65536] = 0.5;
+  const audio = {
+    numberOfChannels: 2, sampleRate: 48000, length: left.length,
+    getChannelData: (index: number) => index ? right : left,
+  } as AudioBuffer;
+  const controller = new AbortController();
+  const file = await encodeWav(audio, {}, controller.signal);
+  const view = new DataView(await file.arrayBuffer());
+  assert.equal(view.getUint32(40, true), left.length * 4);
+  assert.equal(view.getInt16(44, true), 32767);
+  assert.equal(view.getInt16(44 + 65536 * 4, true), 16383);
+  assert.equal(view.getInt16(46 + 65536 * 4, true), -32768);
+  controller.abort();
+  await assert.rejects(encodeWav(audio, {}, controller.signal), { name: "AbortError" });
+});
+
+test("session preparation reuses eight-bar loops and preserves fractional beat timing", async (t) => {
+  const { prepareRunArrangement } = await import("../src/audio/runArrangement");
+  class TestOfflineAudioContext {
+    constructor(_channels: number, _length: number, readonly sampleRate: number) {}
+    createBuffer(numberOfChannels: number, length: number, sampleRate: number) {
+      const samples = new Float32Array(length);
+      return { numberOfChannels, length, sampleRate, getChannelData: () => samples };
+    }
+  }
+  const existing = Object.getOwnPropertyDescriptor(globalThis, "OfflineAudioContext");
+  Object.defineProperty(globalThis, "OfflineAudioContext", { configurable: true, value: TestOfflineAudioContext });
+  t.after(() => {
+    if (existing) Object.defineProperty(globalThis, "OfflineAudioContext", existing);
+    else Reflect.deleteProperty(globalThis, "OfflineAudioContext");
+  });
+
+  const stages = [171, 155, 171].map((cadence, i) => ({
+    cadence, label: "test", id: String(i), minutes: 1,
+  }));
+  const controller = new AbortController();
+  const plan = await prepareRunArrangement(stages, "drift", controller.signal);
+  assert.equal(plan.durationSec, 180);
+  assert.deepEqual(plan.segments.map(({ startSec, endSec }) => [startSec, endSec]),
+    [[0, 60], [60, 120], [120, 180]]);
+  const [first, second, last] = plan.segments;
+  assert.equal(first.loop, last.loop);
+  assert.notEqual(first.loop, second.loop);
+  assert.equal(first.loop.length, Math.round(32 * 24000 * 60 / 171));
+  assert.ok(first.loop.getChannelData(0).some((x) => x !== 0));
+  controller.abort();
+  await assert.rejects(prepareRunArrangement(stages, "drift", controller.signal), { name: "AbortError" });
+});
+
+test("soundtrack WAV repeats source samples, resets phase and fades at exact stage boundaries", async () => {
+  const { exportRunArrangement } = await import("../src/audio/runArrangement");
+  const rate = 24000;
+  const samples = Float32Array.from({ length: 1021 }, (_, i) => (i % 7 - 3) / 4);
+  const loop = {
+    sampleRate: rate, length: samples.length, numberOfChannels: 1, getChannelData: () => samples,
+  } as AudioBuffer;
+  const segments = [{ startSec: 0, endSec: 1, loop }, { startSec: 1, endSec: 2, loop }];
+  const arrangement = { durationSec: 2, segments };
+  const controller = new AbortController();
+  const progress: number[] = [];
+  const file = await exportRunArrangement(arrangement, "Morning", controller.signal, (n) => progress.push(n));
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const view = new DataView(bytes.buffer);
+  const pcm = readRiffChunks(bytes).find((part) => part.id === "data")!;
+  assert.equal(file.type, "audio/wav");
+  assert.equal(pcm.size, 2 * rate * 2);
+  assert.equal(view.getUint32(24, true), rate);
+  assert.ok(findAscii(bytes, "Morning") >= 0);
+  assert.equal(view.getUint32(4, true), bytes.length - 8);
+  assert.deepEqual(progress, [0, 0.5, 1]);
+  for (let i = 0; i < 2 * rate; i++) {
+    const frame = i % rate;
+    const source = samples[frame % samples.length];
+    const gain = Math.min(1, frame / 288, (rate - frame) / 288);
+    assert.equal(view.getInt16(pcm.dataOffset + i * 2, true),
+      Math.trunc(source * gain * (source < 0 ? 32768 : 32767)) || 0);
+  }
+  await assert.rejects(exportRunArrangement(arrangement, "", controller.signal, (n) => {
+    if (n > 0) controller.abort();
+  }), { name: "AbortError" });
+});

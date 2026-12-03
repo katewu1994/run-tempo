@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   FileAudio,
@@ -38,7 +38,7 @@ export function UploadPanel({
   const [isImportingYoutube, setIsImportingYoutube] = useState(false);
   const [activeSource, setActiveSource] = useState<ImportSource>("local");
 
-  useEffect(
+  useLayoutEffect(
     () => () => {
       importAbortRef.current?.abort();
     },
@@ -58,16 +58,16 @@ export function UploadPanel({
 
     try {
       const file = await importYoutubeAudio(youtubeUrl.trim(), controller.signal);
-      await onFileSelect(file);
+      if (!controller.signal.aborted) await onFileSelect(file);
     } catch (importError) {
-      if (importError instanceof DOMException && importError.name === "AbortError") {
+      if (controller.signal.aborted) {
         return;
       }
       setYoutubeError(
         importError instanceof Error ? importError.message : copy.youtube.failed,
       );
     } finally {
-      if (importAbortRef.current === controller) {
+      if (!controller.signal.aborted) {
         importAbortRef.current = null;
         setIsImportingYoutube(false);
       }
@@ -92,7 +92,12 @@ export function UploadPanel({
           aria-selected={activeSource === "local"}
           aria-controls="local-source-panel"
           className={activeSource === "local" ? "active" : ""}
-          onClick={() => setActiveSource("local")}
+          onClick={() => {
+            importAbortRef.current?.abort();
+            setIsImportingYoutube(false);
+            setYoutubeError(null);
+            setActiveSource("local");
+          }}
         >
           <span className="source-tab-icon local" aria-hidden="true">
             <HardDrive size={19} />
@@ -201,6 +206,7 @@ export function UploadPanel({
               accept="audio/*,.mp3,.wav,.m4a,.aac"
               onChange={(event) => {
                 const file = event.target.files?.[0];
+                event.currentTarget.value = "";
                 if (file) {
                   void onFileSelect(file);
                 }
@@ -223,8 +229,10 @@ export function UploadPanel({
         </div>
       )}
 
-      {error ? <p className="error-text">{error}</p> : null}
-      {youtubeError ? <p className="error-text">{youtubeError}</p> : null}
+      <div role="alert">
+        {error ? <p className="error-text">{error}</p> : null}
+        {youtubeError ? <p className="error-text">{youtubeError}</p> : null}
+      </div>
 
       {loadedAudio ? (
         <div className="loaded-audio-summary">

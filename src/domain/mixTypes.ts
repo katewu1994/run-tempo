@@ -56,6 +56,8 @@ export type TrackFeature = {
   embeddedCadenceBpm: number | null;
   durationSec: number;
   detectedBpm: number | null;
+  manualBpm?: number | null;
+  filenameBpm?: number | null;
   bpmCandidates: BpmCandidate[];
   beatConfidence: number | null;
   tempoStability: number | null;
@@ -174,6 +176,9 @@ export type LibraryCoverageItem = {
 };
 
 export type LibraryCoverageReport = {
+  missingRawBpmCount: number;
+  tooShortCount: number;
+  hasClickLockedTracks: boolean;
   items: LibraryCoverageItem[];
   coveredCadenceCount: number;
   totalCadenceCount: number;

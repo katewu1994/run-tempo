@@ -16,7 +16,11 @@ import {
   getSingleTrackBpmDecision,
 } from "../src/audio/bpmCandidates";
 import { analyzeSingleTrackChannels } from "../src/audio/singleTrackBpmCore";
-import { getTempoRatio } from "../src/audio/tempo";
+import { getTempoRatio, resampleTempo } from "../src/audio/tempo";
+import { createMetronomeSamples } from "../src/audio/metronome";
+import { estimateAutoBeatSync } from "../src/audio/autoBeatSync";
+import { createRunBar } from "../src/audio/runSoundtrack";
+import { mixAudio } from "../src/audio/mix";
 
 test("single-track candidates contain octave equivalents only", () => {
   assert.deepEqual(
@@ -333,4 +337,142 @@ test("analysis core detects a synthetic 120 BPM pulse train", async () => {
   );
 
   assert.equal(octaveEquivalent, true, `detected ${analysis.bpm ?? "no BPM"}`);
+});
+
+test("offered patterns can reach the requested cadence without clamping", () => {
+  for (const song of [40, 79.9, 95.1, 175, 240]) {
+    for (const target of [40, 99.5, 170, 240]) {
+      const options = getClickTempoOptions(song, target);
+      assert.equal(options.filter((option) => option.recommended).length, 1);
+      for (const option of options) {
+        assert.equal(option.bpm, getClickTempoBpm(song, option.relation));
+        assert.ok(Math.abs(getTempoRatio(option.bpm, target) * option.bpm - target) < 1e-9);
+      }
+    }
+  }
+  assert.equal(getClickTempoOptions(180, 90).find((item) => item.recommended)?.relation, "1:2");
+  assert.equal(getClickTempoBpm(95.1, "1:2"), 47.55);
+  // 150 BPM is a smaller pitch shift to 124 BPM than 100 BPM.
+  assert.equal(getClickTempoOptions(100, 124).find((item) => item.recommended)?.relation, "3:2");
+});
+
+test("fractional click intervals stay on the absolute beat grid", () => {
+  const rate = 8000;
+  const bpm = 183;
+  const samples = createMetronomeSamples(60, rate, {
+    targetBpm: bpm, offsetMs: 5, volume: 1, accentEvery: 0, clickStyle: "soft",
+  });
+  for (let beat = 0; beat < bpm; beat += 1) {
+    const start = 40 + Math.round(beat * rate * 60 / bpm);
+    assert.equal(samples[start - 1], 0);
+    assert.notEqual(samples[start], 0);
+  }
+});
+
+test("small tempo changes still resample and export uses the preview's gain order", () => {
+  const context = {
+    createBuffer(numberOfChannels: number, length: number, sampleRate: number) {
+      const data = new Float32Array(length);
+      return { numberOfChannels, length, sampleRate, getChannelData: () => data };
+    },
+  } as unknown as AudioContext;
+  const song = context.createBuffer(1, 8000, 8000);
+  assert.equal(resampleTempo(context, song, 1.0005).length, 7996);
+  assert.equal(resampleTempo(context, song, 1), song);
+  for (let i = 0; i < song.length; i++) song.getChannelData(0)[i] = Math.sin(i / 4);
+  const ratio = 0.337;
+  const preview = resampleTempo(context, song, ratio, 2000);
+  assert.equal(preview.length, 2000);
+  assert.deepEqual(preview.getChannelData(0), resampleTempo(context, song, ratio).getChannelData(0).subarray(0, 2000));
+  const click = context.createBuffer(1, 8000, 8000);
+  song.getChannelData(0)[0] = -0.25;
+  click.getChannelData(0)[0] = 0.75;
+  const mixed = mixAudio(context, song, click, 0.5, 2);
+  assert.equal(mixed.getChannelData(0)[0], 0.625);
+});
+
+test("run soundtrack bars follow the absolute frame grid across fractional cadences", () => {
+  const context = soundtrackContext(11025);
+  for (const bpm of [40, 137.4, 183, 240]) {
+    let frames = 0;
+    for (let i = 0; i < 9; i++) {
+      frames += createRunBar(context, bpm, "pulse", i).length;
+      assert.equal(frames, Math.round((i + 1) * 4 * context.sampleRate * 60 / bpm));
+    }
+  }
+});
+
+test("all three scores loop cleanly, preserve headroom and vary over eight bars", () => {
+  const context = soundtrackContext(12000);
+  const styles = ["drift", "pulse", "drive"] as const;
+  const firstBars = styles.map((style) => {
+    const first = createRunBar(context, 180, style, 0).getChannelData(0);
+    // At a cadence with an integral frame count the repeating phrase is bit-identical.
+    assert.deepEqual(first, createRunBar(context, 180, style, 8).getChannelData(0));
+    assert.notDeepEqual(first, createRunBar(context, 180, style, 1).getChannelData(0));
+    for (let bar = 0; bar < 8; bar++) {
+      for (const bpm of [40, 180, 240]) {
+        const audio = createRunBar(context, bpm, style, bar).getChannelData(0);
+        assert.equal(audio[0], 0);
+        assert.equal(audio.at(-1), 0);
+        let energy = 0;
+        let peak = 0;
+        for (const sample of audio) {
+          peak = Math.max(peak, Math.abs(sample));
+          energy += sample * sample;
+        }
+        assert.ok(peak < 1, `${style}, bar ${bar}, ${bpm} BPM peaks at ${peak}`);
+        assert.ok(Math.sqrt(energy / audio.length) > 0.04);
+        for (let beat = 0; beat < 4; beat++) {
+          const offset = Math.round(beat * context.sampleRate * 60 / bpm);
+          const transient = audio.subarray(offset, offset + context.sampleRate * 0.035);
+          assert.ok(transient.some((sample) => Math.abs(sample) > 0.1));
+        }
+      }
+    }
+    return first;
+  });
+  assert.notDeepEqual(firstBars[0], firstBars[1]);
+  assert.notDeepEqual(firstBars[1], firstBars[2]);
+  assert.notDeepEqual(firstBars[2], firstBars[0]);
+});
+
+function soundtrackContext(sampleRate: number): BaseAudioContext {
+  return {
+    sampleRate,
+    createBuffer(numberOfChannels: number, length: number, rate: number) {
+      assert.equal(numberOfChannels, 1);
+      assert.equal(rate, sampleRate);
+      const data = new Float32Array(length);
+      return { length, getChannelData: () => data };
+    },
+  } as unknown as BaseAudioContext;
+}
+
+test("beat alignment anchors half-time and cross-rhythms to the song's first actual pulse, including anti-phase stereo", () => {
+  const sampleRate = 22050;
+  const offsetSec = 0.083;
+  const bpm = 120;
+  const length = sampleRate * 8;
+  const left = new Float32Array(length);
+  for (let onset = offsetSec; onset < 8; onset += 60 / bpm) {
+    const start = Math.round(onset * sampleRate);
+    for (let i = 0; i < 0.02 * sampleRate && start + i < length; i++) {
+      const t = i / sampleRate;
+      left[start + i] = Math.exp(-t * 130) * Math.cos(2 * Math.PI * 440 * t);
+    }
+  }
+  const right = left.map((v) => -v);
+  const audio = {
+    sampleRate, length, numberOfChannels: 2, getChannelData: (i: number) => i ? right : left,
+  } as AudioBuffer;
+  const target = 172;
+  for (const clicksPerBeat of [0.5, 1, 1.5, 2, 3]) {
+    const speed = target / (bpm * clicksPerBeat);
+    const sync = estimateAutoBeatSync(audio, speed, target, bpm);
+    assert.ok(sync);
+    const period = 60 / target;
+    const error = Math.abs(sync.offsetMs / 1000 - offsetSec / speed) % period;
+    assert.ok(Math.min(error, period - error) < 0.012, `incorrect alignment for ${clicksPerBeat} clicks per beat`);
+  }
 });

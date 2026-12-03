@@ -58,37 +58,31 @@ export async function readRunTempoWavMetadata(
     return null;
   }
 
-  const bytes = await file.arrayBuffer();
-
-  if (bytes.byteLength < 12) {
-    return null;
-  }
-
-  const view = new DataView(bytes);
+  if (file.size < 12) return null;
   const decoder = new TextDecoder();
-  const readId = (offset: number) =>
+  const header = await file.slice(0, 12).arrayBuffer();
+  const readId = (bytes: ArrayBuffer, offset: number) =>
     decoder.decode(new Uint8Array(bytes, offset, 4));
 
-  if (readId(0) !== "RIFF" || readId(8) !== "WAVE") {
-    return null;
-  }
+  if (readId(header, 0) !== "RIFF" || readId(header, 8) !== "WAVE") return null;
 
+  // Skip the PCM and artwork without allocating a second copy of the file.
   let offset = 12;
-
-  while (offset + 8 <= bytes.byteLength) {
-    const id = readId(offset);
-    const size = view.getUint32(offset + 4, true);
+  for (let i = 0; i < 256 && offset + 8 <= file.size; i++) {
+    const chunk = await file.slice(offset, offset + 8).arrayBuffer();
+    const id = readId(chunk, 0);
+    const size = new DataView(chunk).getUint32(4, true);
     const payloadStart = offset + 8;
     const payloadEnd = payloadStart + size;
 
-    if (payloadEnd > bytes.byteLength) {
+    if (payloadEnd > file.size) {
       return null;
     }
 
-    if (id === "rtmp") {
+    if (id === "rtmp" && size <= 65536) {
       try {
         const parsed = JSON.parse(
-          decoder.decode(new Uint8Array(bytes, payloadStart, size)),
+          await file.slice(payloadStart, payloadEnd).text(),
         ) as Partial<RunTempoWavMetadata>;
 
         if (

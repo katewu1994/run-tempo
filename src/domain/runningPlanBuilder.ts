@@ -47,16 +47,20 @@ export type RunningPlanSettings = {
 const SECONDS_PER_MINUTE = 60;
 const DEFAULT_MAX_STRETCH_PERCENT = 10;
 const PROGRESSIVE_CADENCE_STEP_BPM = 5;
-export const MAX_MULTI_TRACK_DURATION_SEC = 60 * 60;
+export const MAX_MULTI_TRACK_DURATION_MIN = 60;
+export const MAX_MULTI_TRACK_DURATION_SEC = MAX_MULTI_TRACK_DURATION_MIN * SECONDS_PER_MINUTE;
+export const MAX_CUSTOM_PLAN_PARTS = 20;
 
 export const MIN_RUNNING_BPM = 80;
 export const MAX_RUNNING_BPM = 220;
+export const MIN_FIXED_CADENCE = 40;
+export const MAX_FIXED_CADENCE = 240;
 
 export const DEFAULT_RUNNING_PLAN_SETTINGS: RunningPlanSettings = {
   mode: "constant",
   maxStretchPercent: DEFAULT_MAX_STRETCH_PERCENT,
   constant: {
-    durationMin: 15,
+    durationMin: 20,
     bpm: 180,
   },
   progressive: {
@@ -86,6 +90,24 @@ export const DEFAULT_RUNNING_PLAN_SETTINGS: RunningPlanSettings = {
   },
 };
 
+// Read the editable settings before any renderer safety limits are applied.
+export function getRequestedDurationMinutes(settings: RunningPlanSettings): number {
+  switch (settings.mode) {
+    case "constant":
+      return settings.constant.durationMin;
+    case "interval": {
+      const { warmupMin, fastMin, slowMin, repeats, cooldownMin } = settings.interval;
+      return warmupMin + (fastMin + slowMin) * repeats + cooldownMin;
+    }
+    case "progressive": {
+      const { warmupMin, buildMin, holdMin, cooldownMin } = settings.progressive;
+      return warmupMin + buildMin + holdMin + cooldownMin;
+    }
+    case "custom":
+      return settings.custom.parts.reduce((total, part) => total + part.durationMin, 0);
+  }
+}
+
 export function buildRunningPlanFromSettings(
   settings: RunningPlanSettings,
 ): RunningPlan {
@@ -107,7 +129,7 @@ export function buildRunningPlanFromSettings(
 function buildCustomPlan(settings: RunningPlanSettings): RunningPlan {
   const maxStretchPercent = sanitizeMaxStretchPercent(settings.maxStretchPercent);
   const parts = settings.custom.parts.length > 0
-    ? settings.custom.parts.slice(0, 20)
+    ? settings.custom.parts.slice(0, MAX_CUSTOM_PLAN_PARTS)
     : DEFAULT_RUNNING_PLAN_SETTINGS.custom.parts;
   const segments: RunSegment[] = [];
   const idValues: number[] = [];
@@ -218,8 +240,10 @@ export function getTargetCadenceAtSec(
 }
 
 function buildConstantPlan(settings: RunningPlanSettings): RunningPlan {
-  const durationMin = sanitizeMinutes(settings.constant.durationMin, 15, 1, 240);
-  const bpm = sanitizeBpm(settings.constant.bpm, 180);
+  const durationMin = sanitizeMinutes(
+    settings.constant.durationMin, DEFAULT_RUNNING_PLAN_SETTINGS.constant.durationMin, 1, MAX_MULTI_TRACK_DURATION_MIN,
+  );
+  const bpm = roundCadence(clampNumber(settings.constant.bpm, MIN_FIXED_CADENCE, MAX_FIXED_CADENCE, 180));
   const maxStretchPercent = sanitizeMaxStretchPercent(settings.maxStretchPercent);
   const totalDurationSec = minutesToSeconds(durationMin);
   const segments = [

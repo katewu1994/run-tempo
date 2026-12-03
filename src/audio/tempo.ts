@@ -16,14 +16,14 @@ export function resampleTempo(
   audioContext: AudioContext,
   sourceBuffer: AudioBuffer,
   tempoRatio: number,
+  maxFrames = Infinity,
 ): AudioBuffer {
   const safeRatio = clamp(tempoRatio, MIN_TEMPO_RATIO, MAX_TEMPO_RATIO);
 
-  if (Math.abs(safeRatio - 1) < 0.001) {
-    return cloneAudioBuffer(audioContext, sourceBuffer);
-  }
-
-  const outputLength = Math.max(1, Math.round(sourceBuffer.length / safeRatio));
+  const outputLength = Math.max(1, Math.min(
+    Math.round(sourceBuffer.length / safeRatio), Math.floor(maxFrames),
+  ));
+  if (safeRatio === 1 && outputLength === sourceBuffer.length) return sourceBuffer;
   const outputBuffer = audioContext.createBuffer(
     sourceBuffer.numberOfChannels,
     outputLength,
@@ -33,6 +33,11 @@ export function resampleTempo(
   for (let channel = 0; channel < sourceBuffer.numberOfChannels; channel += 1) {
     const input = sourceBuffer.getChannelData(channel);
     const output = outputBuffer.getChannelData(channel);
+
+    if (safeRatio === 1) {
+      output.set(input.subarray(0, outputLength));
+      continue;
+    }
 
     for (let i = 0; i < outputLength; i += 1) {
       const sourcePosition = i * safeRatio;
@@ -44,23 +49,6 @@ export function resampleTempo(
 
       output[i] = current + (next - current) * fraction;
     }
-  }
-
-  return outputBuffer;
-}
-
-function cloneAudioBuffer(
-  audioContext: AudioContext,
-  sourceBuffer: AudioBuffer,
-): AudioBuffer {
-  const outputBuffer = audioContext.createBuffer(
-    sourceBuffer.numberOfChannels,
-    sourceBuffer.length,
-    sourceBuffer.sampleRate,
-  );
-
-  for (let channel = 0; channel < sourceBuffer.numberOfChannels; channel += 1) {
-    outputBuffer.getChannelData(channel).set(sourceBuffer.getChannelData(channel));
   }
 
   return outputBuffer;

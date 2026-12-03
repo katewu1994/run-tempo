@@ -1,6 +1,5 @@
 export type LoadedAudio = {
   fileName: string;
-  arrayBuffer: ArrayBuffer;
   audioBuffer: AudioBuffer;
   durationSec: number;
   sampleRate: number;

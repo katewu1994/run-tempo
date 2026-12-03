@@ -1,0 +1,29 @@
+.run-artwork {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 65%;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  background-color: #263be9;
+}
+
+.run-artwork > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+@media (max-width: 700px) {
+  .run-artwork {
+    inset: auto 0 0;
+    width: 100%;
+    height: 130px;
+  }
+
+  .run-artwork > svg {
+    width: min(100%, 355px);
+    height: 155px;
+    margin: -13px auto 0;
+  }
+}

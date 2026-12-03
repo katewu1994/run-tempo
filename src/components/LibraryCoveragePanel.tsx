@@ -41,9 +41,15 @@ export function LibraryCoveragePanel({
               ? copy.riskyHint(formatCadenceList(report.riskyCadences))
               : copy.completeHint}
         </p>
-        {hasMissing ? (
-          <small className="coverage-rule-hint">{copy.clickLockedHint}</small>
-        ) : null}
+        {hasMissing && report.missingRawBpmCount > 0 && (
+          <p className="coverage-rule-hint">{copy.missingBpmHint(report.missingRawBpmCount)}</p>
+        )}
+        {hasMissing && report.tooShortCount > 0 && (
+          <p className="coverage-rule-hint">{copy.tooShortHint(report.tooShortCount)}</p>
+        )}
+        {hasMissing && report.hasClickLockedTracks && (
+          <p className="coverage-rule-hint">{copy.clickLockedHint}</p>
+        )}
       </div>
     </div>
   );

@@ -12,10 +12,11 @@ export function scoreTrackForSegment(
   track: TrackFeature,
   segment: RunSegment,
 ): CandidateScore | null {
+  if (!Number.isFinite(track.durationSec) || track.durationSec < 1) return null;
   const hasEmbeddedClick = trackHasEmbeddedClick(track);
   const bestCandidate = track.bpmCandidates
     .filter((candidate) =>
-      Number.isFinite(candidate.bpm) &&
+      Number.isFinite(candidate.bpm) && candidate.bpm > 0 &&
       (!hasEmbeddedClick || candidate.interpretation === "1:1"),
     )
     .reduce<TrackFeature["bpmCandidates"][number] | null>((best, candidate) => {
@@ -37,7 +38,7 @@ export function scoreTrackForSegment(
 
   if (
     hasEmbeddedClick &&
-    requiredStretchPercent > MAX_EMBEDDED_CLICK_STRETCH_PERCENT
+    requiredStretchPercent > MAX_EMBEDDED_CLICK_STRETCH_PERCENT + 1e-9
   ) {
     return null;
   }

@@ -126,7 +126,7 @@ export const PlannerInputSchema = z.object({
   topCandidatesBySegment: z.array(
     z.object({
       segmentId: z.string().min(1),
-      topCandidates: z.array(CandidateScoreSchema),
+      topCandidates: z.array(CandidateScoreSchema).min(1),
     }),
   ),
   rules: z.object({
@@ -137,6 +137,30 @@ export const PlannerInputSchema = z.object({
     minRepeatGapTracks: z.number().int().min(0).max(12),
     preferFolderVariety: z.boolean(),
   }),
+}).superRefine((input, ctx) => {
+  const trackIds = new Set(input.tracks.map((track) => track.trackId));
+  const segmentIds = new Set(input.runningPlan.segments.map((segment) => segment.segmentId));
+  if (trackIds.size !== input.tracks.length || segmentIds.size !== input.runningPlan.segments.length) {
+    ctx.addIssue({ code: "custom", message: "Track and segment IDs must be unique." });
+  }
+  for (const [index, group] of input.topCandidatesBySegment.entries()) {
+    const path = ["topCandidatesBySegment", index];
+    if (!segmentIds.delete(group.segmentId)) {
+      ctx.addIssue({ code: "custom", path, message: "Duplicate or unknown segment." });
+    }
+    const seen = new Set<string>();
+    for (const candidate of group.topCandidates) {
+      if (candidate.segmentId !== group.segmentId || !trackIds.has(candidate.trackId) ||
+          seen.has(candidate.trackId)) {
+        ctx.addIssue({ code: "custom", path, message: "Invalid or duplicate candidate reference." });
+        break;
+      }
+      seen.add(candidate.trackId);
+    }
+  }
+  if (segmentIds.size) {
+    ctx.addIssue({ code: "custom", message: "Missing candidates for a workout segment." });
+  }
 });
 
 export const MetronomeClickStyleSchema = z.enum([

@@ -1,5 +1,6 @@
 import type {
   CandidateScore,
+  ExecutableMixPlan,
   MixPlanVariant,
   OpenAISelectionPlan,
 } from "../domain/mixTypes";
@@ -9,8 +10,8 @@ type CandidateGroup = {
   topCandidates: CandidateScore[];
 };
 
-export function summarizeSelectionPlan(
-  plan: OpenAISelectionPlan,
+export function summarizePlayback(
+  blocks: ExecutableMixPlan["blocks"],
   candidateGroups: CandidateGroup[],
 ): MixPlanVariant["summary"] {
   const candidateScoreByKey = new Map<string, number>();
@@ -24,32 +25,22 @@ export function summarizeSelectionPlan(
     }
   }
 
-  const trackIds: string[] = [];
-  const scores: number[] = [];
-
-  for (const segmentPlan of plan.segmentPlans) {
-    for (const selection of segmentPlan.rankedTrackSelections) {
-      trackIds.push(selection.trackId);
-      const score = candidateScoreByKey.get(
-        `${segmentPlan.segmentId}:${selection.trackId}`,
-      );
-
-      if (score !== undefined) {
-        scores.push(score);
-      }
+  const uniqueTrackIds = new Set<string>();
+  let totalScore = 0;
+  let scoreCount = 0;
+  for (const block of blocks) {
+    uniqueTrackIds.add(block.trackId);
+    const score = candidateScoreByKey.get(`${block.segmentId}:${block.trackId}`);
+    if (score !== undefined) {
+      totalScore += score;
+      scoreCount++;
     }
   }
-
-  const uniqueTrackCount = new Set(trackIds).size;
-
   return {
-    uniqueTrackCount,
-    selectionCount: trackIds.length,
-    repeatCount: Math.max(0, trackIds.length - uniqueTrackCount),
-    averageCandidateScore:
-      scores.length > 0
-        ? scores.reduce((total, score) => total + score, 0) / scores.length
-        : 0,
+    uniqueTrackCount: uniqueTrackIds.size,
+    selectionCount: blocks.length,
+    repeatCount: blocks.length - uniqueTrackIds.size,
+    averageCandidateScore: scoreCount ? totalScore / scoreCount : 0,
   };
 }
 
